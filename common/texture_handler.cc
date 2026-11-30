@@ -1,70 +1,123 @@
 #include "texture_handler.h"
 
-TextureHandler::TextureHandler() {
-    m_texture_ = std::make_unique<flutter::TextureVariant>(
-        flutter::PixelBufferTexture([this](size_t width, size_t height) -> const FlutterDesktopPixelBuffer* {
-            auto buffer = pixel_buffer.get();
-            // Only lock the mutex if the buffer is not null
-            // (to ensure the release callback gets called)
-            if (buffer) {
-                // Gets unlocked in the FlutterDesktopPixelBuffer's release callback.
-                buffer_mutex_.lock();
+#include <algorithm>
+
+// static
+std::shared_ptr<TextureHandler> TextureHandler::Create() {
+    auto handler = std::shared_ptr<TextureHandler>(new TextureHandler());
+    std::weak_ptr<TextureHandler> weak_self = handler;
+
+    handler->m_texture_ = std::make_unique<flutter::TextureVariant>(
+        flutter::PixelBufferTexture([weak_self](size_t width, size_t height) -> const FlutterDesktopPixelBuffer* {
+            auto self = weak_self.lock();
+            if (!self) {
+                return nullptr;
             }
-            return buffer;
+            self->buffer_mutex_.lock();
+            if (self->disposed_ || !self->pixel_buffer_ || self->backing_pixel_buffer_.empty()) {
+                self->buffer_mutex_.unlock();
+                return nullptr;
+            }
+            // Unlocked in FlutterDesktopPixelBuffer::release_callback after upload.
+            return self->pixel_buffer_.get();
         })
     );
-    texture_id_ = TextureHandler::texture_registrar_->RegisterTexture(m_texture_.get());
+    if (TextureHandler::texture_registrar_) {
+        handler->texture_id_ = TextureHandler::texture_registrar_->RegisterTexture(handler->m_texture_.get());
+    }
+    return handler;
 }
 
+TextureHandler::TextureHandler() = default;
+
 TextureHandler::~TextureHandler() {
-    texture_registrar_->UnregisterTexture(texture_id_);
-    m_texture_ = nullptr;
-    pixel_buffer = nullptr;
-    backing_pixel_buffer = nullptr;
+    std::lock_guard<std::mutex> lock(buffer_mutex_);
+    disposed_ = true;
+    pixel_buffer_.reset();
+    backing_pixel_buffer_.clear();
+    m_texture_.reset();
+}
+
+void TextureHandler::Dispose() {
+    int64_t id_to_unregister = -1;
+    {
+        std::lock_guard<std::mutex> lock(buffer_mutex_);
+        if (disposed_) {
+            return;
+        }
+        disposed_ = true;
+        id_to_unregister = texture_id_;
+        texture_id_ = -1;
+    }
+
+    if (id_to_unregister >= 0 && TextureHandler::texture_registrar_) {
+        // Keep this TextureHandler alive until Flutter finishes unregistering
+        // the texture on the raster thread so CopyPixelBuffer / release_callback
+        // can never access freed memory.
+        auto self = shared_from_this();
+        TextureHandler::texture_registrar_->UnregisterTexture(
+            id_to_unregister,
+            [self]() mutable {
+                self.reset();
+            });
+    }
 }
 
 void TextureHandler::onPaintCallback(const void* buffer, int32_t width, int32_t height) {
-    const std::lock_guard<std::mutex> lock(buffer_mutex_);
-    if (!pixel_buffer.get() || pixel_buffer.get()->width != width || pixel_buffer.get()->height != height) {
-        if (!pixel_buffer.get()) {
-            pixel_buffer = std::make_unique<FlutterDesktopPixelBuffer>();
-            pixel_buffer->release_context = &buffer_mutex_;
-            // Gets invoked after the FlutterDesktopPixelBuffer's
-            // backing buffer has been uploaded.
-            pixel_buffer->release_callback = [](void* opaque) {
-                auto mutex = reinterpret_cast<std::mutex*>(opaque);
-                // Gets locked just before |CopyPixelBuffer| returns.
-                mutex->unlock();
-            };
-        }
-        pixel_buffer->width = width;
-        pixel_buffer->height = height;
-        const auto size = width * height * 4;
-        backing_pixel_buffer.reset(new uint8_t[size]);
-        pixel_buffer->buffer = backing_pixel_buffer.get();
+    if (!buffer || width <= 0 || height <= 0) {
+        return;
     }
 
-    TextureHandler::SwapBufferFromBgraToRgba((void*)pixel_buffer->buffer, buffer, width, height);
-    texture_registrar_->MarkTextureFrameAvailable(texture_id_);
-};
+    int64_t tid = -1;
+    {
+        const std::lock_guard<std::mutex> lock(buffer_mutex_);
+        if (disposed_ || texture_id_ < 0) {
+            return;
+        }
 
-void TextureHandler::SwapBufferFromBgraToRgba(void* _dest, const void* _src, int width, int height) {
-    int32_t* dest = (int32_t*)_dest;
-    int32_t* src = (int32_t*)_src;
-    int32_t rgba;
-    int32_t bgra;
-    int length = width * height;
-    for (int i = 0; i < length; i++) {
-        bgra = src[i];
-        // BGRA in hex = 0xAARRGGBB.
-        rgba = (bgra & 0x00ff0000) >> 16 // Red >> Blue.
-            | (bgra & 0xff00ff00) // Green Alpha.
-            | (bgra & 0x000000ff) << 16; // Blue >> Red.
-        dest[i] = rgba;
+        const size_t required_size = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+        if (!pixel_buffer_ ||
+            pixel_buffer_->width != static_cast<size_t>(width) ||
+            pixel_buffer_->height != static_cast<size_t>(height) ||
+            backing_pixel_buffer_.size() != required_size) {
+            if (!pixel_buffer_) {
+                pixel_buffer_ = std::make_unique<FlutterDesktopPixelBuffer>();
+                pixel_buffer_->release_context = &buffer_mutex_;
+                pixel_buffer_->release_callback = [](void* opaque) {
+                    auto* mutex = reinterpret_cast<std::mutex*>(opaque);
+                    // Gets locked just before CopyPixelBuffer returns.
+                    mutex->unlock();
+                };
+            }
+            backing_pixel_buffer_.resize(required_size);
+            pixel_buffer_->width = static_cast<size_t>(width);
+            pixel_buffer_->height = static_cast<size_t>(height);
+            pixel_buffer_->buffer = backing_pixel_buffer_.data();
+        }
+
+        TextureHandler::SwapBufferFromBgraToRgba(backing_pixel_buffer_.data(), buffer, width, height);
+        tid = texture_id_;
+    }
+
+    if (tid >= 0 && TextureHandler::texture_registrar_) {
+        TextureHandler::texture_registrar_->MarkTextureFrameAvailable(tid);
     }
 }
 
-flutter::TextureRegistrar* TextureHandler::texture_registrar_;
+void TextureHandler::SwapBufferFromBgraToRgba(void* _dest, const void* _src, int width, int height) {
+    uint32_t* dest = static_cast<uint32_t*>(_dest);
+    const uint32_t* src = static_cast<const uint32_t*>(_src);
+    const int length = width * height;
+    for (int i = 0; i < length; i++) {
+        const uint32_t bgra = src[i];
+        // BGRA in little-endian = 0xAARRGGBB -> RGBA = 0xAABBGGRR.
+        dest[i] = ((bgra & 0x00ff0000u) >> 16)
+                | (bgra & 0xff00ff00u)
+                | ((bgra & 0x000000ffu) << 16);
+    }
+}
+
+flutter::TextureRegistrar* TextureHandler::texture_registrar_ = nullptr;
 void TextureHandler::InitTextureRegistrar(flutter::TextureRegistrar* registrar) {
     TextureHandler::texture_registrar_ = registrar;
 }

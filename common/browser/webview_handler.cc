@@ -4,53 +4,160 @@
 
 #include "webview_handler.h"
 
-#include <sstream>
-#include <string>
+#include <cmath>
 #include <iostream>
 #include <optional>
+#include <sstream>
+#include <string>
+#include <flutter/event_stream_handler_functions.h>
 #include <flutter/method_channel.h>
 #include <flutter/method_result_functions.h>
 #include <flutter/standard_method_codec.h>
-#include <flutter/event_stream_handler_functions.h>
 
-#include "include/base/cef_callback.h"
 #include "include/cef_app.h"
 #include "include/cef_parser.h"
+#include "include/cef_task.h"
 #include "include/views/cef_browser_view.h"
 #include "include/views/cef_window.h"
-#include "include/wrapper/cef_closure_task.h"
 #include "include/wrapper/cef_helpers.h"
 #include "include/wrapper/cef_message_router.h"
 
+#include "message.h"
 #include "texture_handler.h"
 #include "util.h"
-#include "message.h"
 
 namespace {
 
-// The only browser that currently get focused
-CefRefPtr<CefBrowser> current_focused_browser_ = nullptr;
+std::mutex g_focus_mutex;
+CefRefPtr<WebviewHandler> g_current_focused_handler = nullptr;
+bool g_host_window_active = true;
 
-// Returns a data: URI with the specified contents.
-std::string GetDataURI(const std::string& data, const std::string& mime_type) {
-    return "data:" + mime_type + ";base64," +
-    CefURIEncode(CefBase64Encode(data.data(), data.size()), false)
-        .ToString();
+std::mutex g_platform_runner_mutex;
+WebviewHandler::PlatformTaskRunner g_platform_task_runner = nullptr;
+
+std::mutex g_global_cb_mutex;
+std::function<void(WebviewHandler*)> g_ime_position_callback = nullptr;
+std::function<void(WebviewHandler*)> g_focus_lost_callback = nullptr;
+
+constexpr uint32_t kColorUnderline = 0xFF000000;
+constexpr uint32_t kColorBgColor = 0x00000000;
+
+class ClosureCefTask : public CefTask {
+public:
+    explicit ClosureCefTask(std::function<void()> fn) : fn_(std::move(fn)) {}
+
+    void Execute() override {
+        if (fn_) fn_();
+    }
+
+private:
+    std::function<void()> fn_;
+
+    IMPLEMENT_REFCOUNTING(ClosureCefTask);
+};
+
+struct MouseClickArgs {
+    int x = 0;
+    int y = 0;
+    CefBrowserHost::MouseButtonType button = CefBrowserHost::MouseButtonType::MBT_LEFT;
+    int click_count = 1;
+    uint32_t modifiers = EVENTFLAG_LEFT_MOUSE_BUTTON;
+};
+
+struct MouseMoveArgs {
+    int x = 0;
+    int y = 0;
+    uint32_t modifiers = 0;
+};
+
+struct ScrollArgs {
+    int x = 0;
+    int y = 0;
+    int dx = 0;
+    int dy = 0;
+    uint32_t modifiers = 0;
+};
+
+CefBrowserHost::MouseButtonType IntToMouseButton(int button) {
+    switch (button) {
+        case 1:
+            return CefBrowserHost::MouseButtonType::MBT_RIGHT;
+        case 2:
+            return CefBrowserHost::MouseButtonType::MBT_MIDDLE;
+        case 0:
+        default:
+            return CefBrowserHost::MouseButtonType::MBT_LEFT;
+    }
 }
 
-const std::optional<std::pair<int, int>> GetPointFromArgs(
-    const flutter::EncodableValue* args) {
-    const flutter::EncodableList* list =
-        std::get_if<flutter::EncodableList>(args);
-    if (!list || list->size() != 2) {
+std::optional<MouseClickArgs> GetMouseClickFromArgs(const flutter::EncodableValue* args) {
+    const auto* list = std::get_if<flutter::EncodableList>(args);
+    if (!list || list->size() < 2) {
         return std::nullopt;
     }
-    const auto x = std::get_if<int>(&(*list)[0]);
-    const auto y = std::get_if<int>(&(*list)[1]);
+    const auto* x = std::get_if<int>(&(*list)[0]);
+    const auto* y = std::get_if<int>(&(*list)[1]);
     if (!x || !y) {
         return std::nullopt;
     }
-    return std::make_pair(*x, *y);
+    MouseClickArgs result;
+    result.x = *x;
+    result.y = *y;
+    if (list->size() >= 5) {
+        const auto* btn = std::get_if<int>(&(*list)[2]);
+        const auto* count = std::get_if<int>(&(*list)[3]);
+        const auto* mods = std::get_if<int>(&(*list)[4]);
+        if (btn) result.button = IntToMouseButton(*btn);
+        if (count && *count > 0) result.click_count = *count;
+        if (mods) result.modifiers = static_cast<uint32_t>(*mods);
+    }
+    return result;
+}
+
+std::optional<MouseMoveArgs> GetMouseMoveFromArgs(const flutter::EncodableValue* args, bool dragging) {
+    const auto* list = std::get_if<flutter::EncodableList>(args);
+    if (!list || list->size() < 2) {
+        return std::nullopt;
+    }
+    const auto* x = std::get_if<int>(&(*list)[0]);
+    const auto* y = std::get_if<int>(&(*list)[1]);
+    if (!x || !y) {
+        return std::nullopt;
+    }
+    MouseMoveArgs result;
+    result.x = *x;
+    result.y = *y;
+    if (list->size() >= 3) {
+        const auto* mods = std::get_if<int>(&(*list)[2]);
+        if (mods) result.modifiers = static_cast<uint32_t>(*mods);
+    } else if (dragging) {
+        result.modifiers = EVENTFLAG_LEFT_MOUSE_BUTTON;
+    }
+    return result;
+}
+
+std::optional<ScrollArgs> GetScrollFromArgs(const flutter::EncodableValue* args) {
+    const auto* list = std::get_if<flutter::EncodableList>(args);
+    if (!list || list->size() < 4) {
+        return std::nullopt;
+    }
+    const auto* x = std::get_if<int>(&(*list)[0]);
+    const auto* y = std::get_if<int>(&(*list)[1]);
+    const auto* dx = std::get_if<int>(&(*list)[2]);
+    const auto* dy = std::get_if<int>(&(*list)[3]);
+    if (!x || !y || !dx || !dy) {
+        return std::nullopt;
+    }
+    ScrollArgs result;
+    result.x = *x;
+    result.y = *y;
+    result.dx = *dx;
+    result.dy = *dy;
+    if (list->size() >= 5) {
+        const auto* mods = std::get_if<int>(&(*list)[4]);
+        if (mods) result.modifiers = static_cast<uint32_t>(*mods);
+    }
+    return result;
 }
 
 const std::optional<std::tuple<double, double, double, double, double>> GetPointAnDPIFromArgs(
@@ -75,61 +182,128 @@ int LogicalToDevice(int value, float device_scale_factor) {
     return static_cast<int>(std::floor(scaled_val));
 }
 
-CefRect LogicalToDevice(const CefRect& value, float device_scale_factor, int offsetX, int offsetY) {
-    return CefRect(LogicalToDevice(value.x + offsetX, device_scale_factor),
-                   LogicalToDevice(value.y + offsetY, device_scale_factor),
-                   LogicalToDevice(value.width, device_scale_factor),
-                   LogicalToDevice(value.height, device_scale_factor));
-}
-
 class MessageHandler : public CefMessageRouterBrowserSide::Handler {
 public:
-    typedef std::function<void (const CefString& request)> OnQueryCallback;
+    typedef std::function<void(const CefString& request)> OnQueryCallback;
 
-	explicit MessageHandler(OnQueryCallback cb) : onQueryCallback_(cb) {};
+    explicit MessageHandler(OnQueryCallback cb) : onQueryCallback_(cb) {}
 
-	bool OnQuery(CefRefPtr<CefBrowser> browser,
-				 CefRefPtr<CefFrame> frame,
-				 int64_t query_id,
-				 const CefString& request,
-				 bool persistent,
-				 CefRefPtr<Callback> callback) override {
-
+    bool OnQuery(CefRefPtr<CefBrowser> browser,
+                 CefRefPtr<CefFrame> frame,
+                 int64_t query_id,
+                 const CefString& request,
+                 bool persistent,
+                 CefRefPtr<Callback> callback) override {
         if (this->onQueryCallback_) this->onQueryCallback_(request);
-		callback->Success("");
-		return true;
-	}
+        callback->Success("");
+        return true;
+    }
 
 private:
     OnQueryCallback onQueryCallback_;
 
-	DISALLOW_COPY_AND_ASSIGN(MessageHandler);
+    DISALLOW_COPY_AND_ASSIGN(MessageHandler);
 };
 
 class CustomPdfPrintCallback : public CefPdfPrintCallback {
-    private:
-    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> _result;
+private:
+    std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>> _result;
 
-    public:
-    CustomPdfPrintCallback(std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) : _result(std::move(result)) {}
+public:
+    explicit CustomPdfPrintCallback(std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>> result)
+        : _result(std::move(result)) {}
 
-    void OnPdfPrintFinished(const CefString& path, bool ok) {
-        _result->Success(ok);
+    void OnPdfPrintFinished(const CefString& path, bool ok) override {
+        auto result = _result;
+        WebviewHandler::PostToPlatformThread([result, ok]() {
+            if (result) {
+                result->Success(ok);
+            }
+        });
     }
 
     IMPLEMENT_REFCOUNTING(CustomPdfPrintCallback);
 };
 
+}  // namespace
+
+// static
+void WebviewHandler::SetPlatformTaskRunner(PlatformTaskRunner runner) {
+    std::lock_guard<std::mutex> lock(g_platform_runner_mutex);
+    g_platform_task_runner = std::move(runner);
 }
 
-const CefRefPtr<CefBrowser> WebviewHandler::CurrentFocusedBrowser() {
-    return current_focused_browser_;
+// static
+void WebviewHandler::PostToPlatformThread(std::function<void()> task) {
+    PlatformTaskRunner runner;
+    {
+        std::lock_guard<std::mutex> lock(g_platform_runner_mutex);
+        runner = g_platform_task_runner;
+    }
+    if (runner) {
+        runner(std::move(task));
+    } else if (task) {
+        task();
+    }
+}
+
+// static
+void WebviewHandler::PostToCefUiThread(std::function<void()> task) {
+    if (!task) return;
+    if (CefCurrentlyOn(TID_UI)) {
+        task();
+        return;
+    }
+    CefPostTask(TID_UI, new ClosureCefTask(std::move(task)));
+}
+
+// static
+CefRefPtr<WebviewHandler> WebviewHandler::CurrentFocusedHandler() {
+    std::lock_guard<std::mutex> lock(g_focus_mutex);
+    return g_current_focused_handler;
+}
+
+// static
+CefRefPtr<CefBrowser> WebviewHandler::CurrentFocusedBrowser() {
+    auto handler = CurrentFocusedHandler();
+    if (!handler) return nullptr;
+    return handler->GetBrowser();
+}
+
+// static
+void WebviewHandler::NotifyHostWindowActiveChanged(bool active) {
+    CefRefPtr<WebviewHandler> focused;
+    {
+        std::lock_guard<std::mutex> lock(g_focus_mutex);
+        g_host_window_active = active;
+        focused = g_current_focused_handler;
+    }
+    if (focused) {
+        focused->OnHostWindowActiveChanged(active);
+    }
+}
+
+// static
+void WebviewHandler::SetGlobalImePositionCallback(std::function<void(WebviewHandler*)> cb) {
+    std::lock_guard<std::mutex> lock(g_global_cb_mutex);
+    g_ime_position_callback = std::move(cb);
+}
+
+// static
+void WebviewHandler::SetGlobalFocusLostCallback(std::function<void(WebviewHandler*)> cb) {
+    std::lock_guard<std::mutex> lock(g_global_cb_mutex);
+    g_focus_lost_callback = std::move(cb);
 }
 
 WebviewHandler::WebviewHandler(flutter::BinaryMessenger* messenger, int browser_id, float dpi) {
     const auto browser_id_str = std::to_string(browser_id);
     const auto method_channel_name = "webview_cef/" + browser_id_str;
-    dpi_ = dpi;
+    dpi_ = dpi > 0 ? dpi : 1.0f;
+    {
+        std::lock_guard<std::mutex> lock(g_focus_mutex);
+        host_window_active_ = g_host_window_active;
+    }
+
     browser_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
         messenger,
         method_channel_name,
@@ -149,13 +323,13 @@ WebviewHandler::WebviewHandler(flutter::BinaryMessenger* messenger, int browser_
     auto handler = std::make_unique<flutter::StreamHandlerFunctions<flutter::EncodableValue>>(
         [this](
             const flutter::EncodableValue* arguments,
-            std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&&
-            events
+            std::unique_ptr<flutter::EventSink<flutter::EncodableValue>>&& events
         ) {
             event_sink_ = std::move(events);
             return nullptr;
         },
         [this](const flutter::EncodableValue* arguments) {
+            event_sink_.reset();
             return nullptr;
         }
     );
@@ -163,21 +337,188 @@ WebviewHandler::WebviewHandler(flutter::BinaryMessenger* messenger, int browser_
     event_channel_->SetStreamHandler(std::move(handler));
 }
 
-WebviewHandler::~WebviewHandler() {}
+WebviewHandler::~WebviewHandler() {
+    ReleaseTextureHandler();
+}
+
+CefRefPtr<CefBrowser> WebviewHandler::GetBrowser() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return browser_;
+}
+
+bool WebviewHandler::IsFocused() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return is_focused_ && host_window_active_;
+}
+
+bool WebviewHandler::IsAllowShortcutZoom() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return allow_shortcut_zoom_;
+}
+
+bool WebviewHandler::IsAllowDragging() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return allow_dragging_;
+}
+
+bool WebviewHandler::HasImeCaretRect() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return has_ime_caret_rect_;
+}
+
+CefRect WebviewHandler::GetImeCaretRectInDevicePixels() const {
+    std::lock_guard<std::mutex> lock(state_mutex_);
+    return CefRect(
+        LogicalToDevice(ime_caret_rect_.x + x_, dpi_),
+        LogicalToDevice(ime_caret_rect_.y + y_, dpi_),
+        LogicalToDevice(ime_caret_rect_.width, dpi_),
+        LogicalToDevice(ime_caret_rect_.height, dpi_)
+    );
+}
+
+void WebviewHandler::EmitRawEvent(flutter::EncodableValue event) {
+    CefRefPtr<WebviewHandler> self(this);
+    PostToPlatformThread([self, event = std::move(event)]() {
+        if (self->event_sink_) {
+            self->event_sink_->Success(event);
+        }
+    });
+}
+
+void WebviewHandler::EmitAsyncChannelMessage(const flutter::EncodableValue& value) {
+    const auto event = flutter::EncodableValue(flutter::EncodableMap{
+        {flutter::EncodableValue(kEventType), flutter::EncodableValue(kEventAsyncChannelMessage)},
+        {flutter::EncodableValue(kEventValue), value},
+    });
+    EmitRawEvent(event);
+}
+
+void WebviewHandler::InvokeBrowserMethod(const std::string& method,
+                                         std::unique_ptr<flutter::EncodableValue> args) {
+    CefRefPtr<WebviewHandler> self(this);
+    auto shared_args = std::shared_ptr<flutter::EncodableValue>(std::move(args));
+    PostToPlatformThread([self, method, shared_args]() {
+        if (self->browser_channel_) {
+            if (shared_args) {
+                auto arg_copy = std::make_unique<flutter::EncodableValue>(*shared_args);
+                self->browser_channel_->InvokeMethod(method, std::move(arg_copy));
+            } else {
+                self->browser_channel_->InvokeMethod(method, nullptr);
+            }
+        }
+    });
+}
+
+void WebviewHandler::ClearBrowserFocusState() {
+    std::function<void(WebviewHandler*)> global_cb;
+    {
+        std::lock_guard<std::mutex> lock(g_global_cb_mutex);
+        global_cb = g_focus_lost_callback;
+    }
+    if (global_cb) {
+        global_cb(this);
+    }
+    if (onFocusLostCallback) {
+        onFocusLostCallback(this);
+    }
+
+    cancelDragging();
+
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self]() {
+        auto browser = self->GetBrowser();
+        if (browser && browser->GetHost()) {
+            browser->GetHost()->ImeCancelComposition();
+            browser->GetHost()->SetFocus(false);
+        }
+    });
+}
 
 void WebviewHandler::Focus() {
-    if (this->is_focused_) return;
-    this->is_focused_ = true;
-    this->browser_->GetHost()->SetFocus(true);
-    current_focused_browser_ = this->browser_;
+    CefRefPtr<WebviewHandler> prev_focused = nullptr;
+    bool host_active = true;
+    {
+        std::lock_guard<std::mutex> lock(g_focus_mutex);
+        host_active = g_host_window_active;
+        if (g_current_focused_handler && g_current_focused_handler.get() != this) {
+            prev_focused = g_current_focused_handler;
+        }
+        g_current_focused_handler = this;
+    }
+
+    if (prev_focused) {
+        prev_focused->Unfocus();
+        // Ensure we remain the current focused handler.
+        std::lock_guard<std::mutex> lock(g_focus_mutex);
+        g_current_focused_handler = this;
+    }
+
+    bool should_set_cef_focus = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        host_window_active_ = host_active;
+        if (is_focused_ && host_window_active_) {
+            return;
+        }
+        is_focused_ = true;
+        should_set_cef_focus = (browser_ != nullptr && host_window_active_);
+    }
+
+    if (should_set_cef_focus) {
+        CefRefPtr<WebviewHandler> self(this);
+        PostToCefUiThread([self]() {
+            auto browser = self->GetBrowser();
+            if (browser && browser->GetHost() && self->IsFocused()) {
+                browser->GetHost()->SetFocus(true);
+            }
+        });
+    }
 }
 
 void WebviewHandler::Unfocus() {
-    if (!this->is_focused_) return;
-    this->is_focused_ = false;
-    this->browser_->GetHost()->SetFocus(false);
-    if (current_focused_browser_ && current_focused_browser_->IsSame(this->browser_)) {
-        current_focused_browser_ = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_focus_mutex);
+        if (g_current_focused_handler && g_current_focused_handler.get() == this) {
+            g_current_focused_handler = nullptr;
+        }
+    }
+
+    bool was_focused = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        was_focused = is_focused_;
+        is_focused_ = false;
+    }
+
+    if (was_focused) {
+        ClearBrowserFocusState();
+    }
+}
+
+void WebviewHandler::OnHostWindowActiveChanged(bool active) {
+    bool is_focused = false;
+    bool active_changed = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        active_changed = (host_window_active_ != active);
+        host_window_active_ = active;
+        is_focused = is_focused_;
+    }
+
+    if (!active_changed || !is_focused) {
+        return;
+    }
+
+    if (active) {
+        CefRefPtr<WebviewHandler> self(this);
+        PostToCefUiThread([self]() {
+            auto browser = self->GetBrowser();
+            if (browser && browser->GetHost() && self->IsFocused()) {
+                browser->GetHost()->SetFocus(true);
+            }
+        });
+    } else {
+        ClearBrowserFocusState();
     }
 }
 
@@ -237,13 +578,29 @@ void WebviewHandler::OnLoadEnd(CefRefPtr<CefBrowser> browser,
     }
 }
 
+void WebviewHandler::OnTakeFocus(CefRefPtr<CefBrowser> browser, bool next) {
+    CEF_REQUIRE_UI_THREAD();
+    if (browser->IsPopup()) return;
+    EmitEvent(kEventTakeFocus, next);
+}
+
 void WebviewHandler::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
     CEF_REQUIRE_UI_THREAD();
 
     if (browser->IsPopup()) return;
 
-    this->browser_ = browser;
-    this->browser_channel_->InvokeMethod("onBrowserCreated", nullptr);
+    bool should_focus = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        this->browser_ = browser;
+        should_focus = (this->is_focused_ && this->host_window_active_);
+    }
+
+    if (should_focus) {
+        browser->GetHost()->SetFocus(true);
+    }
+
+    InvokeBrowserMethod("onBrowserCreated", nullptr);
 
     // Create the browser-side router for query handling.
     CefMessageRouterConfig config;
@@ -251,30 +608,45 @@ void WebviewHandler::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
 
     // Register handlers with the router.
     this->message_handler_.reset(new MessageHandler([this](const CefString& request) {
-        auto args = std::make_unique<flutter::EncodableValue>(flutter::EncodableValue(request.ToString()));
-        this->browser_channel_->InvokeMethod("onCefQuery", std::move(args));
+        auto args = std::make_unique<flutter::EncodableValue>(request.ToString());
+        InvokeBrowserMethod("onCefQuery", std::move(args));
     }));
     this->message_router_->AddHandler(message_handler_.get(), false);
 }
 
 // Returns texture_id
 int64_t WebviewHandler::AttachView() {
-    if (!this->onPaintCallback) {
-        this->texture_handler.reset(new TextureHandler());
-        this->onPaintCallback = [this](const void* buffer, int32_t width, int32_t height) {
-            this->texture_handler->onPaintCallback(buffer, width, height);
-        };
+    std::lock_guard<std::mutex> lock(paint_mutex_);
+    if (!texture_handler_) {
+        texture_handler_ = TextureHandler::Create();
     }
-    return this->texture_handler->texture_id();
+    return texture_handler_->texture_id();
+}
+
+void WebviewHandler::ReleaseTextureHandler() {
+    std::shared_ptr<TextureHandler> old_texture;
+    {
+        std::lock_guard<std::mutex> lock(paint_mutex_);
+        old_texture = std::move(texture_handler_);
+    }
+    if (old_texture) {
+        old_texture->Dispose();
+    }
 }
 
 void WebviewHandler::DeattachView() {
-    this->onPaintCallback = nullptr;
-    this->texture_handler.reset();
+    this->Unfocus();
+    ReleaseTextureHandler();
 }
 
 void WebviewHandler::Invalidate() {
-    this->browser_->GetHost()->Invalidate(CefBrowserHost::PaintElementType::PET_VIEW);
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self]() {
+        auto browser = self->GetBrowser();
+        if (browser && browser->GetHost()) {
+            browser->GetHost()->Invalidate(CefBrowserHost::PaintElementType::PET_VIEW);
+        }
+    });
 }
 
 bool WebviewHandler::DoClose(CefRefPtr<CefBrowser> browser) {
@@ -284,37 +656,36 @@ bool WebviewHandler::DoClose(CefRefPtr<CefBrowser> browser) {
         return false;
     }
 
-    this->browser_channel_->SetMethodCallHandler(nullptr);
-    this->browser_channel_ = nullptr;
-    this->browser_ = nullptr;
+    this->Unfocus();
 
-    this->message_router_->RemoveHandler(message_handler_.get());
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        this->browser_ = nullptr;
+    }
+
+    if (this->message_router_ && this->message_handler_) {
+        this->message_router_->RemoveHandler(message_handler_.get());
+    }
     this->message_handler_.reset();
     this->message_router_ = nullptr;
-    this->texture_handler.reset();
 
-    if (this->onBrowserClose) this->onBrowserClose();
+    CefRefPtr<WebviewHandler> self(this);
+    PostToPlatformThread([self]() {
+        if (self->browser_channel_) {
+            self->browser_channel_->SetMethodCallHandler(nullptr);
+            self->browser_channel_ = nullptr;
+        }
+        self->event_sink_.reset();
+        self->event_channel_.reset();
+        self->ReleaseTextureHandler();
+        if (self->onBrowserClose) self->onBrowserClose();
+    });
+
     return false;
 }
 
 void WebviewHandler::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
-    // CEF_REQUIRE_UI_THREAD();
 }
-
-// bool WebviewHandler::OnBeforePopup(CefRefPtr<CefBrowser> browser,
-//                                   CefRefPtr<CefFrame> frame,
-//                                   const CefString& target_url,
-//                                   const CefString& target_frame_name,
-//                                   CefLifeSpanHandler::WindowOpenDisposition target_disposition,
-//                                   bool user_gesture,
-//                                   const CefPopupFeatures& popupFeatures,
-//                                   CefWindowInfo& windowInfo,
-//                                   CefRefPtr<CefClient>& client,
-//                                   CefBrowserSettings& settings,
-//                                   CefRefPtr<CefDictionaryValue>& extra_info,
-//                                   bool* no_javascript_access) {
-//     return true;
-// }
 
 void WebviewHandler::OnLoadError(CefRefPtr<CefBrowser> browser,
                                 CefRefPtr<CefFrame> frame,
@@ -326,7 +697,7 @@ void WebviewHandler::OnLoadError(CefRefPtr<CefBrowser> browser,
     // Allow Chrome to show the error page.
     if (IsChromeRuntimeEnabled())
         return;
-    
+
     // Don't display an error for downloaded files.
     if (errorCode == ERR_ABORTED)
         return;
@@ -341,14 +712,13 @@ void WebviewHandler::OnLoadError(CefRefPtr<CefBrowser> browser,
 }
 
 void WebviewHandler::CloseAllBrowsers(bool force_close) {
-    if (!CefCurrentlyOn(TID_UI)) {
-        // Execute on the UI thread.
-        //    CefPostTask(TID_UI, base::BindOnce(&SimpleHandler::CloseAllBrowsers, this,
-        //                                       force_close));
-        return;
-    }
-
-    this->browser_->GetHost()->CloseBrowser(force_close);
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self, force_close]() {
+        auto browser = self->GetBrowser();
+        if (browser && browser->GetHost()) {
+            browser->GetHost()->CloseBrowser(force_close);
+        }
+    });
 }
 
 // static
@@ -362,74 +732,178 @@ bool WebviewHandler::IsChromeRuntimeEnabled() {
     return value == 1;
 }
 
-void WebviewHandler::sendScrollEvent(int x, int y, int deltaX, int deltaY) {
-    CefMouseEvent ev;
-    ev.x = x;
-    ev.y = y;
-    this->browser_->GetHost()->SendMouseWheelEvent(ev, deltaX, deltaY);
+void WebviewHandler::sendScrollEvent(int x, int y, int deltaX, int deltaY, uint32_t modifiers) {
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self, x, y, deltaX, deltaY, modifiers]() {
+        auto browser = self->GetBrowser();
+        if (!browser || !browser->GetHost()) return;
+
+        CefMouseEvent ev;
+        ev.x = x;
+        ev.y = y;
+        ev.modifiers = modifiers;
+        browser->GetHost()->SendMouseWheelEvent(ev, deltaX, deltaY);
+    });
 }
 
-void WebviewHandler::changeSize(float a_dpi, int w, int h)
-{
-    if (this->dpi_ != a_dpi) {
-        this->dpi_ = a_dpi;
-        this->browser_->GetHost()->NotifyScreenInfoChanged();
+void WebviewHandler::changeSize(float a_dpi, int w, int h) {
+    bool dpi_changed = false;
+    bool size_changed = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (a_dpi > 0 && this->dpi_ != a_dpi) {
+            this->dpi_ = a_dpi;
+            dpi_changed = true;
+        }
+
+        uint32_t next_w = w > 0 ? static_cast<uint32_t>(w) : 1;
+        uint32_t next_h = h > 0 ? static_cast<uint32_t>(h) : 1;
+        if (this->width_ != next_w || this->height_ != next_h) {
+            this->width_ = next_w;
+            this->height_ = next_h;
+            size_changed = true;
+        }
     }
 
-    if (this->width_ != (uint32_t)w || this->height_ != (uint32_t)h) {
-        this->width_ = w;
-        this->height_ = h;
-        this->browser_->GetHost()->WasResized();
+    if (dpi_changed || size_changed) {
+        CefRefPtr<WebviewHandler> self(this);
+        PostToCefUiThread([self, dpi_changed, size_changed]() {
+            auto browser = self->GetBrowser();
+            if (browser && browser->GetHost()) {
+                if (dpi_changed) {
+                    browser->GetHost()->NotifyScreenInfoChanged();
+                }
+                if (size_changed) {
+                    browser->GetHost()->WasResized();
+                }
+            }
+        });
     }
 }
 
-void WebviewHandler::updateViewOffset(int x, int y)
-{
-    this->x_ = x;
-    this->y_ = y;
+void WebviewHandler::updateViewOffset(int x, int y) {
+    bool changed = false;
+    bool has_ime_rect = false;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        changed = (this->x_ != x || this->y_ != y);
+        this->x_ = x;
+        this->y_ = y;
+        has_ime_rect = this->has_ime_caret_rect_;
+    }
+
+    if (changed && has_ime_rect && IsFocused()) {
+        CefRefPtr<WebviewHandler> self(this);
+        PostToPlatformThread([self]() {
+            std::function<void(WebviewHandler*)> global_cb;
+            {
+                std::lock_guard<std::mutex> lock(g_global_cb_mutex);
+                global_cb = g_ime_position_callback;
+            }
+            if (global_cb) {
+                global_cb(self.get());
+            }
+            if (self->onImePositionChangedCallback) {
+                self->onImePositionChangedCallback(self.get());
+            }
+        });
+    }
 }
 
-void WebviewHandler::cursorClick(int x, int y, bool up)
-{
-    CefMouseEvent ev;
-    ev.x = x;
-    ev.y = y;
-    ev.modifiers = EVENTFLAG_LEFT_MOUSE_BUTTON;
-    if(up && is_dragging_) {
-        this->browser_->GetHost()->DragTargetDrop(ev);
-        this->browser_->GetHost()->DragSourceSystemDragEnded();
-        is_dragging_ = false;
-    } else {
-        this->browser_->GetHost()->SendMouseClickEvent(ev, CefBrowserHost::MouseButtonType::MBT_LEFT, up, 1);
-    }
+void WebviewHandler::cursorClick(int x, int y, bool up,
+                                 CefBrowserHost::MouseButtonType button,
+                                 int click_count,
+                                 uint32_t modifiers) {
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self, x, y, up, button, click_count, modifiers]() {
+        auto browser = self->GetBrowser();
+        if (!browser || !browser->GetHost()) return;
+
+        CefMouseEvent ev;
+        ev.x = x;
+        ev.y = y;
+        ev.modifiers = modifiers;
+
+        bool should_drop = false;
+        {
+            std::lock_guard<std::mutex> lock(self->state_mutex_);
+            if (up && self->is_dragging_ && button == CefBrowserHost::MouseButtonType::MBT_LEFT) {
+                self->is_dragging_ = false;
+                should_drop = true;
+            }
+        }
+
+        if (should_drop) {
+            browser->GetHost()->DragTargetDrop(ev);
+            browser->GetHost()->DragSourceEndedAt(x, y, DRAG_OPERATION_EVERY);
+            browser->GetHost()->DragSourceSystemDragEnded();
+        } else {
+            browser->GetHost()->SendMouseClickEvent(ev, button, up, click_count);
+        }
+    });
 }
 
-void WebviewHandler::cursorMove(int x , int y, bool dragging)
-{
-    CefMouseEvent ev;
-    ev.x = x;
-    ev.y = y;
-    if(dragging) {
-        ev.modifiers = EVENTFLAG_LEFT_MOUSE_BUTTON;
-    }
-    if(is_dragging_ && dragging) {
-        this->browser_->GetHost()->DragTargetDragOver(ev, DRAG_OPERATION_EVERY);
-    } else {
-        this->browser_->GetHost()->SendMouseMoveEvent(ev, false);
-    }
+void WebviewHandler::cursorMove(int x, int y, bool dragging, uint32_t modifiers, bool mouse_leave) {
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self, x, y, dragging, modifiers, mouse_leave]() {
+        auto browser = self->GetBrowser();
+        if (!browser || !browser->GetHost()) return;
+
+        CefMouseEvent ev;
+        ev.x = x;
+        ev.y = y;
+        ev.modifiers = modifiers;
+
+        bool in_drag = false;
+        {
+            std::lock_guard<std::mutex> lock(self->state_mutex_);
+            in_drag = self->is_dragging_;
+        }
+
+        if (in_drag && dragging && !mouse_leave) {
+            browser->GetHost()->DragTargetDragOver(ev, DRAG_OPERATION_EVERY);
+        } else {
+            browser->GetHost()->SendMouseMoveEvent(ev, mouse_leave);
+        }
+    });
+}
+
+void WebviewHandler::cancelDragging() {
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self]() {
+        auto browser = self->GetBrowser();
+        bool was_dragging = false;
+        {
+            std::lock_guard<std::mutex> lock(self->state_mutex_);
+            was_dragging = self->is_dragging_;
+            self->is_dragging_ = false;
+        }
+
+        if (was_dragging && browser && browser->GetHost()) {
+            browser->GetHost()->DragTargetDragLeave();
+            browser->GetHost()->DragSourceSystemDragEnded();
+        }
+    });
 }
 
 bool WebviewHandler::StartDragging(CefRefPtr<CefBrowser> browser,
                                   CefRefPtr<CefDragData> drag_data,
                                   DragOperationsMask allowed_ops,
                                   int x,
-                                  int y){
+                                  int y) {
+    CEF_REQUIRE_UI_THREAD();
+    if (!IsAllowDragging()) return false;
+    if (!browser || !browser->GetHost()) return false;
+
     CefMouseEvent ev;
     ev.x = x;
     ev.y = y;
     ev.modifiers = EVENTFLAG_LEFT_MOUSE_BUTTON;
-    this->browser_->GetHost()->DragTargetDragEnter(drag_data, ev, DRAG_OPERATION_EVERY);
-    is_dragging_ = true;
+    browser->GetHost()->DragTargetDragEnter(drag_data, ev, allowed_ops);
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        is_dragging_ = true;
+    }
     return true;
 }
 
@@ -449,88 +923,208 @@ void WebviewHandler::OnImeCompositionRangeChanged(CefRefPtr<CefBrowser> browser,
 
     if (!character_bounds.empty()) {
         auto firstCharacter = character_bounds.front();
-        if (firstCharacter != _prevIMEPosition) {
-            _prevIMEPosition = firstCharacter;
-            EmitEvent(kEventIMEComposionPositionChanged, flutter::EncodableMap{
-                {flutter::EncodableValue("x"), flutter::EncodableValue(static_cast<int32_t>(firstCharacter.x))},
-                {flutter::EncodableValue("y"), flutter::EncodableValue(static_cast<int32_t>(firstCharacter.y + firstCharacter.height))},
-            });
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            ime_caret_rect_ = firstCharacter;
+            has_ime_caret_rect_ = true;
         }
+
+        CefRefPtr<WebviewHandler> self(this);
+        PostToPlatformThread([self]() {
+            std::function<void(WebviewHandler*)> global_cb;
+            {
+                std::lock_guard<std::mutex> lock(g_global_cb_mutex);
+                global_cb = g_ime_position_callback;
+            }
+            if (global_cb) {
+                global_cb(self.get());
+            }
+            if (self->onImePositionChangedCallback) {
+                self->onImePositionChangedCallback(self.get());
+            }
+        });
+
+        EmitEvent(kEventIMEComposionPositionChanged, flutter::EncodableMap{
+            {flutter::EncodableValue("x"), flutter::EncodableValue(static_cast<int32_t>(firstCharacter.x))},
+            {flutter::EncodableValue("y"), flutter::EncodableValue(static_cast<int32_t>(firstCharacter.y + firstCharacter.height))},
+            {flutter::EncodableValue("width"), flutter::EncodableValue(static_cast<int32_t>(firstCharacter.width))},
+            {flutter::EncodableValue("height"), flutter::EncodableValue(static_cast<int32_t>(firstCharacter.height))},
+        });
     }
 }
 
-void WebviewHandler::sendKeyEvent(CefKeyEvent ev)
-{
-    this->browser_->GetHost()->SendKeyEvent(ev);
+void WebviewHandler::OnVirtualKeyboardRequested(CefRefPtr<CefBrowser> browser,
+                                                TextInputMode input_mode) {
+    CEF_REQUIRE_UI_THREAD();
+    if (browser->IsPopup()) return;
+    bool editable = (input_mode != CEF_TEXT_INPUT_MODE_NONE);
+    EmitEvent(kEventTextInputModeChanged, editable);
 }
 
-void WebviewHandler::loadUrl(std::string url)
-{
-    this->browser_->GetMainFrame()->LoadURL(url);
+void WebviewHandler::sendKeyEvent(CefKeyEvent ev) {
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self, ev]() {
+        auto browser = self->GetBrowser();
+        if (browser && browser->GetHost()) {
+            browser->GetHost()->SendKeyEvent(ev);
+        }
+    });
 }
 
-std::string WebviewHandler::getUrl()
-{
-    return this->browser_->GetMainFrame()->GetURL();
+void WebviewHandler::ImeSetComposition(const CefString& text,
+                                       const std::vector<CefCompositionUnderline>& underlines,
+                                       const CefRange& replacement_range,
+                                       const CefRange& selection_range) {
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self, text, underlines, replacement_range, selection_range]() {
+        auto browser = self->GetBrowser();
+        if (browser && browser->GetHost()) {
+            browser->GetHost()->ImeSetComposition(text, underlines, replacement_range, selection_range);
+        }
+    });
+}
+
+void WebviewHandler::ImeCommitText(const CefString& text,
+                                   const CefRange& replacement_range,
+                                   int relative_cursor_pos) {
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self, text, replacement_range, relative_cursor_pos]() {
+        auto browser = self->GetBrowser();
+        if (browser && browser->GetHost()) {
+            browser->GetHost()->ImeCommitText(text, replacement_range, relative_cursor_pos);
+        }
+    });
+}
+
+void WebviewHandler::ImeFinishComposingText(bool keep_selection) {
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self, keep_selection]() {
+        auto browser = self->GetBrowser();
+        if (browser && browser->GetHost()) {
+            browser->GetHost()->ImeFinishComposingText(keep_selection);
+        }
+    });
+}
+
+void WebviewHandler::ImeCancelComposition() {
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self]() {
+        auto browser = self->GetBrowser();
+        if (browser && browser->GetHost()) {
+            browser->GetHost()->ImeCancelComposition();
+        }
+    });
+}
+
+void WebviewHandler::loadUrl(std::string url) {
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self, url = std::move(url)]() {
+        auto browser = self->GetBrowser();
+        if (browser && browser->GetMainFrame()) {
+            browser->GetMainFrame()->LoadURL(url);
+        }
+    });
+}
+
+std::string WebviewHandler::getUrl() {
+    auto browser = GetBrowser();
+    if (browser && browser->GetMainFrame()) {
+        return browser->GetMainFrame()->GetURL();
+    }
+    return "";
 }
 
 bool WebviewHandler::canGoForward() {
-    return this->browser_->GetMainFrame()->GetBrowser()->CanGoForward();
+    auto browser = GetBrowser();
+    return browser ? browser->CanGoForward() : false;
 }
 
 void WebviewHandler::goForward() {
-    this->browser_->GetMainFrame()->GetBrowser()->GoForward();
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self]() {
+        auto browser = self->GetBrowser();
+        if (browser) browser->GoForward();
+    });
 }
 
 bool WebviewHandler::canGoBack() {
-    return this->browser_->GetMainFrame()->GetBrowser()->CanGoBack();
+    auto browser = GetBrowser();
+    return browser ? browser->CanGoBack() : false;
 }
 
 void WebviewHandler::goBack() {
-    this->browser_->GetMainFrame()->GetBrowser()->GoBack();
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self]() {
+        auto browser = self->GetBrowser();
+        if (browser) browser->GoBack();
+    });
 }
 
 void WebviewHandler::reload() {
-    this->browser_->GetMainFrame()->GetBrowser()->Reload();
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self]() {
+        auto browser = self->GetBrowser();
+        if (browser) browser->Reload();
+    });
 }
 
 void WebviewHandler::stopLoad() {
-    this->browser_->GetMainFrame()->GetBrowser()->StopLoad();
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self]() {
+        auto browser = self->GetBrowser();
+        if (browser) browser->StopLoad();
+    });
 }
 
 void WebviewHandler::openDevTools() {
-    CefWindowInfo windowInfo;
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self]() {
+        auto browser = self->GetBrowser();
+        if (!browser || !browser->GetHost()) return;
+
+        CefWindowInfo windowInfo;
 #ifdef _WIN32
-    windowInfo.SetAsPopup(nullptr, "DevTools");
+        windowInfo.SetAsPopup(nullptr, "DevTools");
 #endif
-    this->browser_->GetHost()->ShowDevTools(windowInfo, this, CefBrowserSettings(), CefPoint());
+        browser->GetHost()->ShowDevTools(windowInfo, self, CefBrowserSettings(), CefPoint());
+    });
 }
 
-void WebviewHandler::GetViewRect(CefRefPtr<CefBrowser> browser, CefRect &rect) {
+void WebviewHandler::GetViewRect(CefRefPtr<CefBrowser> browser, CefRect& rect) {
     CEF_REQUIRE_UI_THREAD();
 
+    std::lock_guard<std::mutex> lock(state_mutex_);
     rect.x = rect.y = 0;
-    if (width_ < 1) {
-        rect.width = 1;
-    } else {
-        rect.width = width_;
-    }
-
-    if (height_ < 1) {
-        rect.height = 1;
-    } else {
-        rect.height = height_;
-    }
+    rect.width = width_ < 1 ? 1 : static_cast<int>(width_);
+    rect.height = height_ < 1 ? 1 : static_cast<int>(height_);
 }
 
 void WebviewHandler::PrintToPDF(std::string path, const CefPdfPrintSettings& settings, std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
-    CefRefPtr<CustomPdfPrintCallback> callback = new CustomPdfPrintCallback(std::move(result));
-    this->browser_->GetHost()->PrintToPDF(path, settings, callback);
+    auto shared_result = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(std::move(result));
+    CefRefPtr<WebviewHandler> self(this);
+    PostToCefUiThread([self, path = std::move(path), settings, shared_result]() {
+        auto browser = self->GetBrowser();
+        if (!browser || !browser->GetHost()) {
+            PostToPlatformThread([shared_result]() {
+                if (shared_result) shared_result->Error("browser not ready yet");
+            });
+            return;
+        }
+        CefRefPtr<CustomPdfPrintCallback> callback = new CustomPdfPrintCallback(shared_result);
+        browser->GetHost()->PrintToPDF(path, settings, callback);
+    });
 }
 
 bool WebviewHandler::GetScreenInfo(CefRefPtr<CefBrowser> browser, CefScreenInfo& screen_info) {
-    if (screen_info.device_scale_factor != this->dpi_) {
-        screen_info.device_scale_factor = this->dpi_;
+    CEF_REQUIRE_UI_THREAD();
+
+    float dpi = 1.0f;
+    {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        dpi = this->dpi_;
+    }
+    if (screen_info.device_scale_factor != dpi) {
+        screen_info.device_scale_factor = dpi;
         return true;
     }
 
@@ -538,28 +1132,92 @@ bool WebviewHandler::GetScreenInfo(CefRefPtr<CefBrowser> browser, CefScreenInfo&
 }
 
 void WebviewHandler::OnPaint(CefRefPtr<CefBrowser> browser, CefRenderHandler::PaintElementType type,
-                            const CefRenderHandler::RectList &dirtyRects, const void *buffer, int w, int h) {
-    if (this->onPaintCallback) this->onPaintCallback(buffer, w, h);
+                            const CefRenderHandler::RectList& dirtyRects, const void* buffer, int w, int h) {
+    CEF_REQUIRE_UI_THREAD();
+
+    std::shared_ptr<TextureHandler> texture;
+    {
+        std::lock_guard<std::mutex> lock(paint_mutex_);
+        texture = texture_handler_;
+    }
+    if (texture) {
+        texture->onPaintCallback(buffer, w, h);
+    }
 }
 
 void WebviewHandler::HandleMethodCall(
-		const flutter::MethodCall<flutter::EncodableValue>& method_call,
-		std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+        const flutter::MethodCall<flutter::EncodableValue>& method_call,
+        std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
 
-    if (!this->browser_) {
+    const auto& method = method_call.method_name();
+
+    // Focus/unfocus/allowShortcutZoom/view attachment can be updated even before browser_ is created.
+    if (method == "focus") {
+        this->Focus();
+        result->Success();
+        return;
+    }
+    if (method == "unfocus") {
+        this->Unfocus();
+        result->Success();
+        return;
+    }
+    if (method == "setAllowShortcutZoom") {
+        if (const auto* allow = std::get_if<bool>(method_call.arguments())) {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            allow_shortcut_zoom_ = *allow;
+        }
+        result->Success();
+        return;
+    }
+    if (method == "setAllowDragging") {
+        if (const auto* allow = std::get_if<bool>(method_call.arguments())) {
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                allow_dragging_ = *allow;
+            }
+            if (!*allow) {
+                this->cancelDragging();
+            }
+        }
+        result->Success();
+        return;
+    }
+    if (method == "attachView") {
+        result->Success(flutter::EncodableValue(this->AttachView()));
+        return;
+    }
+    if (method == "deattachView") {
+        this->DeattachView();
+        result->Success();
+        return;
+    }
+
+    auto browser = GetBrowser();
+    if (!browser) {
         result->Error("browser not ready yet");
         return;
     }
 
-    if (method_call.method_name().compare("loadUrl") == 0) {
-        if (const auto url = std::get_if<std::string>(method_call.arguments())) {
+    if (method == "loadUrl") {
+        if (const auto* url = std::get_if<std::string>(method_call.arguments())) {
             this->loadUrl(*url);
             result->Success();
         } else {
             result->Error("url is required");
         }
     }
-    else if (method_call.method_name().compare("setSize") == 0) {
+    else if (method == "getUrl") {
+        auto shared_result = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(std::move(result));
+        CefRefPtr<WebviewHandler> self(this);
+        PostToCefUiThread([self, shared_result]() {
+            std::string url = self->getUrl();
+            PostToPlatformThread([shared_result, url = std::move(url)]() {
+                if (shared_result) shared_result->Success(flutter::EncodableValue(url));
+            });
+        });
+    }
+    else if (method == "setSize") {
         auto tuple = GetPointAnDPIFromArgs(method_call.arguments());
         if (tuple) {
             const auto [dpi, width, height, x, y] = tuple.value();
@@ -573,91 +1231,167 @@ void WebviewHandler::HandleMethodCall(
 
         result->Success();
     }
-    else if (method_call.method_name().compare("cursorClickDown") == 0) {
-        this->Focus();
+    else if (method == "cursorClickDown") {
+        const auto click = GetMouseClickFromArgs(method_call.arguments());
+        if (click) {
+            this->cursorClick(click->x, click->y, false, click->button, click->click_count, click->modifiers);
+        }
+        result->Success();
+    }
+    else if (method == "cursorClickUp") {
+        const auto click = GetMouseClickFromArgs(method_call.arguments());
+        if (click) {
+            this->cursorClick(click->x, click->y, true, click->button, click->click_count, click->modifiers);
+        }
+        result->Success();
+    }
+    else if (method == "cursorMove") {
+        const auto move = GetMouseMoveFromArgs(method_call.arguments(), false);
+        if (move) {
+            this->cursorMove(move->x, move->y, false, move->modifiers, false);
+        }
+        result->Success();
+    }
+    else if (method == "cursorDragging") {
+        const auto move = GetMouseMoveFromArgs(method_call.arguments(), true);
+        if (move) {
+            this->cursorMove(move->x, move->y, true, move->modifiers, false);
+        }
+        result->Success();
+    }
+    else if (method == "cursorLeave") {
+        const auto move = GetMouseMoveFromArgs(method_call.arguments(), false);
+        if (move) {
+            this->cursorMove(move->x, move->y, false, move->modifiers, true);
+        }
+        result->Success();
+    }
+    else if (method == "cursorCancel") {
+        this->cancelDragging();
+        result->Success();
+    }
+    else if (method == "setScrollDelta") {
+        const auto scroll = GetScrollFromArgs(method_call.arguments());
+        if (scroll) {
+            this->sendScrollEvent(scroll->x, scroll->y, scroll->dx, scroll->dy, scroll->modifiers);
+        }
+        result->Success();
+    }
+    else if (method == "setZoomLevel") {
+        if (const auto* level = std::get_if<double>(method_call.arguments())) {
+            double zoom = *level;
+            CefRefPtr<WebviewHandler> self(this);
+            PostToCefUiThread([self, zoom]() {
+                auto b = self->GetBrowser();
+                if (b && b->GetHost()) b->GetHost()->SetZoomLevel(zoom);
+            });
+        }
+        result->Success();
+    }
+    else if (method == "getZoomLevel") {
+        auto shared_result = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(std::move(result));
+        CefRefPtr<WebviewHandler> self(this);
+        PostToCefUiThread([self, shared_result]() {
+            double zoom = 0.0;
+            auto b = self->GetBrowser();
+            if (b && b->GetHost()) {
+                zoom = b->GetHost()->GetZoomLevel();
+            }
+            PostToPlatformThread([shared_result, zoom]() {
+                if (shared_result) shared_result->Success(flutter::EncodableValue(zoom));
+            });
+        });
+    }
+    else if (method == "imeSetComposition") {
+        if (const auto* text = std::get_if<std::string>(method_call.arguments())) {
+            CefString cTextStr(*text);
+            std::vector<CefCompositionUnderline> underlines;
+            cef_composition_underline_t underline = {};
+            underline.range.from = 0;
+            underline.range.to = static_cast<int>(cTextStr.length());
+            underline.color = kColorUnderline;
+            underline.background_color = kColorBgColor;
+            underline.thick = 0;
+            underline.style = CEF_CUS_DOT;
+            underlines.push_back(underline);
 
-        const auto point = GetPointFromArgs(method_call.arguments());
-        this->cursorClick(point->first, point->second, false);
+            auto selection_end = static_cast<int>(cTextStr.length());
+            this->ImeSetComposition(cTextStr, underlines, CefRange(UINT32_MAX, UINT32_MAX),
+                                    CefRange(selection_end, selection_end));
+        }
         result->Success();
     }
-    else if (method_call.method_name().compare("cursorClickUp") == 0) {
-        const auto point = GetPointFromArgs(method_call.arguments());
-        this->cursorClick(point->first, point->second, true);
+    else if (method == "imeCommitText") {
+        if (const auto* text = std::get_if<std::string>(method_call.arguments())) {
+            this->ImeCommitText(CefString(*text), CefRange(UINT32_MAX, UINT32_MAX), 0);
+        }
         result->Success();
     }
-    else if (method_call.method_name().compare("cursorMove") == 0) {
-        const auto point = GetPointFromArgs(method_call.arguments());
-        this->cursorMove(point->first, point->second, false);
+    else if (method == "imeFinishComposingText") {
+        this->ImeFinishComposingText(false);
         result->Success();
     }
-    else if (method_call.method_name().compare("cursorDragging") == 0) {
-        const auto point = GetPointFromArgs(method_call.arguments());
-        this->cursorMove(point->first, point->second, true);
+    else if (method == "imeCancelComposition") {
+        this->ImeCancelComposition();
         result->Success();
     }
-    else if (method_call.method_name().compare("setScrollDelta") == 0) {
-        const flutter::EncodableList* list =
-            std::get_if<flutter::EncodableList>(method_call.arguments());
-        const auto x = *std::get_if<int>(&(*list)[0]);
-        const auto y = *std::get_if<int>(&(*list)[1]);
-        const auto deltaX = *std::get_if<int>(&(*list)[2]);
-        const auto deltaY = *std::get_if<int>(&(*list)[3]);
-        this->sendScrollEvent(x, y, deltaX, deltaY);
-        result->Success();
-    }
-    else if (method_call.method_name().compare("setZoomLevel") == 0) {
-        const auto level = std::get_if<double>(method_call.arguments());
-        if (level) browser_->GetHost()->SetZoomLevel(*level);
-        result->Success();
-    }
-    else if (method_call.method_name().compare("getZoomLevel") == 0) {
-        result->Success(browser_->GetHost()->GetZoomLevel());
-    }
-    else if (method_call.method_name().compare("unfocus") == 0) {
-        this->Unfocus();
-        result->Success();
-    }
-    else if (method_call.method_name().compare("focus") == 0) {
-        this->Focus();
-        result->Success();
-    }
-    else if (method_call.method_name().compare("goForward") == 0) {
+    else if (method == "goForward") {
         this->goForward();
         result->Success();
     }
-    else if (method_call.method_name().compare("canGoForward") == 0) {
-        result->Success(flutter::EncodableValue(this->canGoForward()));
+    else if (method == "canGoForward") {
+        auto shared_result = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(std::move(result));
+        CefRefPtr<WebviewHandler> self(this);
+        PostToCefUiThread([self, shared_result]() {
+            bool can = self->canGoForward();
+            PostToPlatformThread([shared_result, can]() {
+                if (shared_result) shared_result->Success(flutter::EncodableValue(can));
+            });
+        });
     }
-    else if (method_call.method_name().compare("goBack") == 0) {
+    else if (method == "goBack") {
         this->goBack();
         result->Success();
     }
-    else if (method_call.method_name().compare("canGoBack") == 0) {
-        result->Success(flutter::EncodableValue(this->canGoBack()));
+    else if (method == "canGoBack") {
+        auto shared_result = std::shared_ptr<flutter::MethodResult<flutter::EncodableValue>>(std::move(result));
+        CefRefPtr<WebviewHandler> self(this);
+        PostToCefUiThread([self, shared_result]() {
+            bool can = self->canGoBack();
+            PostToPlatformThread([shared_result, can]() {
+                if (shared_result) shared_result->Success(flutter::EncodableValue(can));
+            });
+        });
     }
-    else if (method_call.method_name().compare("stopLoad") == 0) {
+    else if (method == "stopLoad") {
         this->stopLoad();
         result->Success();
     }
-    else if (method_call.method_name().compare("reload") == 0) {
+    else if (method == "reload") {
         this->reload();
         result->Success();
     }
-    else if (method_call.method_name().compare("openDevTools") == 0) {
+    else if (method == "openDevTools") {
         this->openDevTools();
         result->Success();
     }
-    else if (method_call.method_name().compare("evaluateJavaScript") == 0) {
+    else if (method == "evaluateJavaScript") {
         auto msg = async_channel_message::EvaluateJavaScript::CreateCefProcessMessage(method_call.arguments());
         if (!msg) {
             result->Error(kErrorInvalidArguments);
             return;
         }
 
-        this->browser_->GetMainFrame()->SendProcessMessage(PID_RENDERER, msg);
+        CefRefPtr<WebviewHandler> self(this);
+        PostToCefUiThread([self, msg]() {
+            auto b = self->GetBrowser();
+            if (b && b->GetMainFrame()) {
+                b->GetMainFrame()->SendProcessMessage(PID_RENDERER, msg);
+            }
+        });
         result->Success();
     }
-    else if (method_call.method_name().compare("printToPDF") == 0) {
+    else if (method == "printToPDF") {
         const flutter::EncodableMap* m = std::get_if<flutter::EncodableMap>(method_call.arguments());
 
         auto filepath = util::GetStringFromMap(m, "path");
@@ -670,7 +1404,7 @@ void WebviewHandler::HandleMethodCall(
 
         auto backgrounds_enabled = util::GetBoolFromMap(m, "backgroundsEnabled");
         if (backgrounds_enabled) {
-            printSettings.print_background = true;
+            printSettings.print_background = *backgrounds_enabled;
         }
 
         auto page_width = util::GetIntFromMap(m, "pageWidth");
@@ -682,21 +1416,13 @@ void WebviewHandler::HandleMethodCall(
 
         this->PrintToPDF(*filepath, printSettings, std::move(result));
     }
-    else if (method_call.method_name().compare("attachView") == 0) {
-        result->Success(flutter::EncodableValue(this->AttachView()));
-    }
-    else if (method_call.method_name().compare("deattachView") == 0) {
-        this->DeattachView();
-        result->Success();
-    }
-    else if (method_call.method_name().compare("invalidate") == 0) {
+    else if (method == "invalidate") {
         this->Invalidate();
         result->Success();
     }
-    else if (method_call.method_name().compare("dispose") == 0) {
+    else if (method == "dispose") {
         this->Unfocus();
-
-        this->browser_->GetHost()->CloseBrowser(false);
+        this->CloseAllBrowsers(false);
         result->Success();
     }
     else {
@@ -708,6 +1434,7 @@ bool WebviewHandler::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
                                               CefRefPtr<CefFrame> frame,
                                               CefProcessId source_process,
                                               CefRefPtr<CefProcessMessage> message) {
+    CEF_REQUIRE_UI_THREAD();
 
     auto message_name = message->GetName();
     if (message_name == ipc::EvaluateJavaScriptResponse) {
@@ -716,7 +1443,10 @@ bool WebviewHandler::OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
         return true;
     }
 
-    return this->message_router_->OnProcessMessageReceived(browser, frame, source_process, message);
+    if (this->message_router_) {
+        return this->message_router_->OnProcessMessageReceived(browser, frame, source_process, message);
+    }
+    return false;
 }
 
 void WebviewHandler::OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
@@ -725,7 +1455,9 @@ void WebviewHandler::OnRenderProcessTerminated(CefRefPtr<CefBrowser> browser,
                                                const CefString& error_string) {
     CEF_REQUIRE_UI_THREAD();
 
-    this->message_router_->OnRenderProcessTerminated(browser);
+    if (this->message_router_) {
+        this->message_router_->OnRenderProcessTerminated(browser);
+    }
 }
 
 bool WebviewHandler::OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
@@ -735,6 +1467,8 @@ bool WebviewHandler::OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
                                     bool is_redirect) {
     CEF_REQUIRE_UI_THREAD();
 
-    this->message_router_->OnBeforeBrowse(browser, frame);
+    if (this->message_router_) {
+        this->message_router_->OnBeforeBrowse(browser, frame);
+    }
     return false;
 }

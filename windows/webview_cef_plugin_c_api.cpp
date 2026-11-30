@@ -118,6 +118,13 @@ FLUTTER_PLUGIN_EXPORT int InitCEFProcesses() {
 }
 
 FLUTTER_PLUGIN_EXPORT void ProcessMessageForCEF(unsigned int message, unsigned __int64 wParam, __int64 lParam) {
+	// Keyboard and IME messages are now handled directly via FlutterView window
+	// subclassing inside WebviewCefPlugin. Keep this symbol as a no-op when the
+	// subclass is active to avoid duplicate key dispatch for legacy runners.
+	if (webview_cef::WebviewCefPlugin::IsSubclassInstalled()) {
+		return;
+	}
+
 	switch (message) {
     case WM_IME_SETCONTEXT:
     	return;
@@ -136,7 +143,7 @@ FLUTTER_PLUGIN_EXPORT void ProcessMessageForCEF(unsigned int message, unsigned _
     case WM_KEYDOWN:
     case WM_KEYUP:
     case WM_CHAR:
-		if (!webview_cef::composingText) {
+		if (!webview_cef::composingText && wParam != VK_PROCESSKEY) {
 			processKeyEventForCEF(message, wParam, lParam);
 		}
 		return;

@@ -82,20 +82,27 @@ WebviewApp::WebviewApp(std::unique_ptr<flutter::MethodChannel<flutter::Encodable
 
 void WebviewApp::OnContextInitialized() {
     CEF_REQUIRE_UI_THREAD();
-    plugin_channel_->InvokeMethod("onCEFInitialized", nullptr);
+    CefRefPtr<WebviewApp> self(this);
+    WebviewHandler::PostToPlatformThread([self]() {
+        if (self->plugin_channel_) {
+            self->plugin_channel_->InvokeMethod("onCEFInitialized", nullptr);
+        }
+    });
 }
 
 void WebviewApp::CreateBrowser(CefRefPtr<WebviewHandler> handler) {
-    // Specify CEF browser settings here.
-    CefBrowserSettings browser_settings;
-    browser_settings.windowless_frame_rate = 60;
+    WebviewHandler::PostToCefUiThread([handler]() {
+        // Specify CEF browser settings here.
+        CefBrowserSettings browser_settings;
+        browser_settings.windowless_frame_rate = 60;
 
-    std::string url = "about:blank";
+        std::string url = "about:blank";
 
-    CefWindowInfo window_info;
-    window_info.SetAsWindowless(nullptr);
-    CefBrowserHost::CreateBrowser(window_info, handler, url, browser_settings,
-                                nullptr, nullptr);
+        CefWindowInfo window_info;
+        window_info.SetAsWindowless(nullptr);
+        CefBrowserHost::CreateBrowser(window_info, handler, url, browser_settings,
+                                      nullptr, nullptr);
+    });
 }
 
 CefRefPtr<CefClient> WebviewApp::GetDefaultClient() {

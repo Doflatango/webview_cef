@@ -19,7 +19,7 @@ _startCEF() async {
     _hasCallStartCEF = true;
 
     _pluginChannel.setMethodCallHandler((call) async {
-      if (call.method == 'onCEFInitialized') {
+      if (call.method == 'onCEFInitialized' && !_cefStarted.isCompleted) {
         _cefStarted.complete();
       }
     });
@@ -44,12 +44,15 @@ const _kEventLoadEnd = "loadEnd";
 const _kEventLoadError = "loadError";
 const _kIMEComposionPositionChanged = "imeComposionPositionChanged";
 const _kEventAsyncChannelMessage = 'asyncChannelMessage';
+const _kEventTakeFocus = "takeFocus";
+const _kEventTextInputModeChanged = "textInputModeChanged";
 
 class WebViewController extends ChangeNotifier {
   static int _id = 0;
 
   final Completer<void> _creatingCompleter = Completer<void>();
   bool _isInitialized = false;
+  bool _channelsReady = false;
 
   bool _headless = false;
   bool get isHeadless => _headless;
@@ -89,7 +92,9 @@ class WebViewController extends ChangeNotifier {
 
   WebViewController({
     bool headless = false,
-  }) : _headless = headless;
+    bool allowDragging = true,
+  })  : _headless = headless,
+        _allowDragging = allowDragging;
 
   /// Initializes the underlying platform view.
   Future<void> initialize() async {
@@ -111,44 +116,68 @@ class WebViewController extends ChangeNotifier {
         'dpi': PlatformDispatcher.instance.implicitView?.devicePixelRatio,
       };
       final textureId = await _pluginChannel.invokeMethod<int>('createBrowser', createBrowserArgs) ?? 0;
-      if (textureId != 0) _textureIdCompleter.complete(textureId);
+      _channelsReady = true;
+      if (textureId != 0 && !_textureIdCompleter.isCompleted) {
+        _textureIdCompleter.complete(textureId);
+      }
       _eventChannel = EventChannel('webview_cef/$_browserID/events');
       _eventStreamSubscription = _eventChannel.receiveBroadcastStream().listen(_handleBrowserEvents);
+
+      if (_allowShortcutZoom) {
+        unawaited(_broswerChannel.invokeMethod('setAllowShortcutZoom', true));
+      }
+      if (!_allowDragging) {
+        unawaited(_broswerChannel.invokeMethod('setAllowDragging', false));
+      }
+      if (_pendingNativeFocus) {
+        _pendingNativeFocus = false;
+        unawaited(_broswerChannel.invokeMethod('focus'));
+      }
     } on PlatformException catch (e) {
-      _creatingCompleter.completeError(e);
+      if (!_creatingCompleter.isCompleted) {
+        _creatingCompleter.completeError(e);
+      }
     }
     notifyListeners();
 
     return _creatingCompleter.future;
   }
 
-  deattachView() async {
-    assert(!_headless);
+  Future<void> deattachView() async {
+    if (_isDisposed || _headless) return;
 
     _headless = true;
     _textureIdCompleter = Completer();
-    await _broswerChannel.invokeMethod<int>('deattachView');
+    if (_channelsReady) {
+      await _broswerChannel.invokeMethod<int>('deattachView');
+    }
     notifyListeners();
   }
 
-  attachView() async {
-    assert(_headless);
+  Future<void> attachView() async {
+    if (_isDisposed || !_headless) return;
 
     _headless = false;
-    _broswerChannel.invokeMethod<int>('attachView').then((tid) {
-      _textureIdCompleter.complete(tid);
-    });
+    if (_channelsReady) {
+      final tid = await _broswerChannel.invokeMethod<int>('attachView');
+      if (tid != null && !_textureIdCompleter.isCompleted) {
+        _textureIdCompleter.complete(tid);
+      }
+    }
     notifyListeners();
   }
 
-  invalidate() async {
+  Future<void> invalidate() async {
+    if (_isDisposed || !_channelsReady) return;
     await _broswerChannel.invokeMethod<int>('invalidate');
   }
 
   Future<dynamic> _methodCallhandler(MethodCall call) async {
     switch (call.method) {
       case 'onBrowserCreated':
-        _creatingCompleter.complete();
+        if (!_creatingCompleter.isCompleted) {
+          _creatingCompleter.complete();
+        }
         return null;
       case 'onCefQuery':
         onCefQuery?.call(request: call.arguments);
@@ -158,7 +187,7 @@ class WebViewController extends ChangeNotifier {
     return null;
   }
 
-  _handleBrowserEvents(dynamic event) {
+  void _handleBrowserEvents(dynamic event) {
     final m = event as Map<dynamic, dynamic>;
     switch (m['type']) {
       case _kEventURLChanged:
@@ -168,7 +197,10 @@ class WebViewController extends ChangeNotifier {
         onTitleChanged?.call(m['value'] as String);
         return;
       case _kEventCursorChanged:
-        _cursorType.value = CursorType.values[m['value'] as int];
+        final idx = m['value'] as int;
+        if (idx >= 0 && idx < CursorType.values.length) {
+          _cursorType.value = CursorType.values[idx];
+        }
         return;
       case _kEventScrollOffsetChanged:
         final offset = m['value'] as Map<dynamic, dynamic>;
@@ -196,7 +228,18 @@ class WebViewController extends ChangeNotifier {
         return;
       case _kIMEComposionPositionChanged:
         final pos = m['value'] as Map<dynamic, dynamic>;
-        _onIMEComposionPositionChanged?.call((pos['x'] as int).toDouble(), (pos['y'] as int).toDouble());
+        _onIMEComposionPositionChanged?.call(
+          (pos['x'] as int).toDouble(),
+          (pos['y'] as int).toDouble(),
+          ((pos['width'] as int?) ?? 1).toDouble(),
+          ((pos['height'] as int?) ?? 16).toDouble(),
+        );
+        return;
+      case _kEventTakeFocus:
+        _onTakeFocus?.call(m['value'] as bool);
+        return;
+      case _kEventTextInputModeChanged:
+        _onTextInputModeChanged?.call(m['value'] as bool);
         return;
       case _kEventAsyncChannelMessage:
         _AsyncChannelMessageManager.handleChannelEvents(m['value']);
@@ -205,15 +248,23 @@ class WebViewController extends ChangeNotifier {
     }
   }
 
-  Function(double, double)? _onIMEComposionPositionChanged;
+  void Function(double x, double y, double width, double height)? _onIMEComposionPositionChanged;
+  void Function(bool next)? _onTakeFocus;
+  void Function(bool editable)? _onTextInputModeChanged;
+  VoidCallback? _onFocusRequested;
+  bool _pendingNativeFocus = false;
 
   @override
   Future<void> dispose() async {
-    await _creatingCompleter.future;
+    if (_isInitialized) {
+      await _creatingCompleter.future;
+    }
     if (!_isDisposed) {
       _isDisposed = true;
-      await _broswerChannel.invokeMethod('dispose');
-      _eventStreamSubscription?.cancel();
+      if (_channelsReady) {
+        await _broswerChannel.invokeMethod('dispose');
+      }
+      await _eventStreamSubscription?.cancel();
       _cursorType.dispose();
     }
     super.dispose();
@@ -222,21 +273,21 @@ class WebViewController extends ChangeNotifier {
   /// Loads the given [url].
   Future<void> loadUrl(String url) async {
     assert(!_isDisposed);
-    if (_isDisposed) return;
+    if (_isDisposed || !_channelsReady) return;
 
     return _broswerChannel.invokeMethod('loadUrl', url);
   }
 
   Future<String?> getUrl() async {
     assert(!_isDisposed);
-    if (_isDisposed) return null;
+    if (_isDisposed || !_channelsReady) return null;
 
     return _broswerChannel.invokeMethod('getUrl');
   }
 
   Future<void> stopLoad() async {
     assert(!_isDisposed);
-    if (_isDisposed) return;
+    if (_isDisposed || !_channelsReady) return;
 
     return _broswerChannel.invokeMethod('stopLoad');
   }
@@ -244,53 +295,74 @@ class WebViewController extends ChangeNotifier {
   /// Reloads the current document.
   Future<void> reload() async {
     assert(!_isDisposed);
-    if (_isDisposed) return;
+    if (_isDisposed || !_channelsReady) return;
 
     return _broswerChannel.invokeMethod('reload');
   }
 
   Future<bool> canGoForward() async {
     assert(!_isDisposed);
-    if (_isDisposed) return false;
+    if (_isDisposed || !_channelsReady) return false;
 
     return await _broswerChannel.invokeMethod('canGoForward');
   }
 
   Future<void> goForward() async {
     assert(!_isDisposed);
-    if (_isDisposed) return;
+    if (_isDisposed || !_channelsReady) return;
 
     return _broswerChannel.invokeMethod('goForward');
   }
 
   Future<bool> canGoBack() async {
     assert(!_isDisposed);
-    if (_isDisposed) return false;
+    if (_isDisposed || !_channelsReady) return false;
 
     return await _broswerChannel.invokeMethod('canGoBack');
   }
 
   Future<void> goBack() async {
     assert(!_isDisposed);
-    if (_isDisposed) return;
+    if (_isDisposed || !_channelsReady) return;
 
     return _broswerChannel.invokeMethod('goBack');
   }
 
   Future<dynamic> evaluateJavaScript(String code, [bool throwEvalError = false]) async {
     assert(!_isDisposed);
-    if (_isDisposed) return;
+    if (_isDisposed || !_channelsReady) return;
 
     final message = EvaluateJavaScriptMessage(code, throwEvalError: throwEvalError);
     return _AsyncChannelMessageManager.invokeMethod(_broswerChannel, message);
   }
 
   /// If true, allows "Ctrl + +/-" and "Ctrl + mouse wheel" to control page scaling
-  bool allowShortcutZoom = false;
+  bool _allowShortcutZoom = false;
+  bool get allowShortcutZoom => _allowShortcutZoom;
+  set allowShortcutZoom(bool value) {
+    if (_allowShortcutZoom == value) return;
+    _allowShortcutZoom = value;
+    if (_channelsReady && !_isDisposed) {
+      unawaited(_broswerChannel.invokeMethod('setAllowShortcutZoom', value));
+    }
+  }
+
+  /// If false, disables HTML5 / element drag-and-drop inside the WebView
+  /// (text selection and scrollbar dragging remain unaffected).
+  bool _allowDragging = true;
+  bool get allowDragging => _allowDragging;
+  set allowDragging(bool value) {
+    if (_allowDragging == value) return;
+    _allowDragging = value;
+    if (_channelsReady && !_isDisposed) {
+      unawaited(_broswerChannel.invokeMethod('setAllowDragging', value));
+    }
+  }
+
   double _zoomLevel = 1.0;
   Future<double?> getZoomLevel() async {
     assert(!_isDisposed);
-    if (_isDisposed) return null;
+    if (_isDisposed || !_channelsReady) return null;
 
     final v = await _broswerChannel.invokeMethod<double>('getZoomLevel');
     if (v != null) _zoomLevel = v;
@@ -299,7 +371,7 @@ class WebViewController extends ChangeNotifier {
 
   Future<void> setZoomLevel(double level) async {
     assert(!_isDisposed);
-    if (_isDisposed) return;
+    if (_isDisposed || !_channelsReady) return;
 
     await _broswerChannel.invokeMethod('setZoomLevel', level);
     _zoomLevel = level;
@@ -309,7 +381,7 @@ class WebViewController extends ChangeNotifier {
 
   Future<void> openDevTools() async {
     assert(!_isDisposed);
-    if (_isDisposed) return;
+    if (_isDisposed || !_channelsReady) return;
 
     return _broswerChannel.invokeMethod('openDevTools');
   }
@@ -327,8 +399,8 @@ class WebViewController extends ChangeNotifier {
     int? pageHeight,
     bool backgroundsEnabled = true,
   }) async {
-   assert(!_isDisposed);
-    if (_isDisposed) return false;
+    assert(!_isDisposed);
+    if (_isDisposed || !_channelsReady) return false;
 
     return (await _broswerChannel.invokeMethod<bool>('printToPDF', {
       'path': filepath,
@@ -338,68 +410,139 @@ class WebViewController extends ChangeNotifier {
     })) ?? false;
   }
 
+  /// Requests focus on the attached WebView widget (keeping Flutter and CEF focus in sync).
   Future<void> focus() async {
     assert(!_isDisposed);
     if (_isDisposed) return;
+
+    if (_onFocusRequested != null) {
+      _onFocusRequested!.call();
+      return;
+    }
+    return _focusNative();
+  }
+
+  Future<void> _focusNative() async {
+    if (_isDisposed) return;
+    if (!_channelsReady) {
+      _pendingNativeFocus = true;
+      return;
+    }
 
     return _broswerChannel.invokeMethod('focus');
   }
 
   Future<void> _unfocus() async {
-    assert(!_isDisposed);
-    if (_isDisposed) return;
+    _pendingNativeFocus = false;
+    if (_isDisposed || !_channelsReady) return;
 
     return _broswerChannel.invokeMethod('unfocus');
   }
 
   /// Moves the virtual cursor to [position].
-  Future<void> _cursorMove(Offset position) async {
-    assert(!_isDisposed);
-    if (_isDisposed) return;
-
-    return _broswerChannel
-        .invokeMethod('cursorMove', [position.dx.round(), position.dy.round()]);
-  }
-
-  Future<void> _cursorDragging(Offset position) async {
-    assert(!_isDisposed);
-    if (_isDisposed) return;
+  Future<void> _cursorMove(Offset position, {int modifiers = 0}) async {
+    if (_isDisposed || !_channelsReady) return;
 
     return _broswerChannel.invokeMethod(
-        'cursorDragging', [position.dx.round(), position.dy.round()]);
+      'cursorMove',
+      [position.dx.round(), position.dy.round(), modifiers],
+    );
   }
 
-  Future<void> _cursorClickDown(Offset position) async {
-    assert(!_isDisposed);
-    if (_isDisposed) return;
+  Future<void> _cursorDragging(Offset position, {int modifiers = 0}) async {
+    if (_isDisposed || !_channelsReady) return;
 
     return _broswerChannel.invokeMethod(
-        'cursorClickDown', [position.dx.round(), position.dy.round()]);
+      'cursorDragging',
+      [position.dx.round(), position.dy.round(), modifiers],
+    );
   }
 
-  Future<void> _cursorClickUp(Offset position) async {
-    assert(!_isDisposed);
-    if (_isDisposed) return;
+  Future<void> _cursorLeave(Offset position, {int modifiers = 0}) async {
+    if (_isDisposed || !_channelsReady) return;
 
     return _broswerChannel.invokeMethod(
-        'cursorClickUp', [position.dx.round(), position.dy.round()]);
+      'cursorLeave',
+      [position.dx.round(), position.dy.round(), modifiers],
+    );
+  }
+
+  Future<void> _cursorCancel() async {
+    if (_isDisposed || !_channelsReady) return;
+
+    return _broswerChannel.invokeMethod('cursorCancel');
+  }
+
+  Future<void> _cursorClickDown(
+    Offset position, {
+    int button = 0,
+    int clickCount = 1,
+    int modifiers = 0,
+  }) async {
+    if (_isDisposed || !_channelsReady) return;
+
+    return _broswerChannel.invokeMethod(
+      'cursorClickDown',
+      [position.dx.round(), position.dy.round(), button, clickCount, modifiers],
+    );
+  }
+
+  Future<void> _cursorClickUp(
+    Offset position, {
+    int button = 0,
+    int clickCount = 1,
+    int modifiers = 0,
+  }) async {
+    if (_isDisposed || !_channelsReady) return;
+
+    return _broswerChannel.invokeMethod(
+      'cursorClickUp',
+      [position.dx.round(), position.dy.round(), button, clickCount, modifiers],
+    );
   }
 
   /// Sets the horizontal and vertical scroll delta.
-  Future<void> _setScrollDelta(Offset position, int dx, int dy) async {
-    assert(!_isDisposed);
-    if (_isDisposed) return;
+  Future<void> _setScrollDelta(
+    Offset position,
+    int dx,
+    int dy, {
+    int modifiers = 0,
+  }) async {
+    if (_isDisposed || !_channelsReady) return;
 
     return _broswerChannel.invokeMethod(
-        'setScrollDelta', [position.dx.round(), position.dy.round(), dx, dy]);
+      'setScrollDelta',
+      [position.dx.round(), position.dy.round(), dx, dy, modifiers],
+    );
   }
 
   /// Sets the surface size to the provided [size].
   Future<void> _setSize(double dpi, Size size, Offset viewOffset) async {
-    assert(!_isDisposed);
-    if (_isDisposed) return;
+    if (_isDisposed || !_channelsReady) return;
 
-    return _broswerChannel
-        .invokeMethod('setSize', [dpi, size.width, size.height, viewOffset.dx, viewOffset.dy]);
+    return _broswerChannel.invokeMethod(
+      'setSize',
+      [dpi, size.width, size.height, viewOffset.dx, viewOffset.dy],
+    );
+  }
+
+  Future<void> _imeSetComposition(String text) async {
+    if (_isDisposed || !_channelsReady) return;
+    return _broswerChannel.invokeMethod('imeSetComposition', text);
+  }
+
+  Future<void> _imeCommitText(String text) async {
+    if (_isDisposed || !_channelsReady) return;
+    return _broswerChannel.invokeMethod('imeCommitText', text);
+  }
+
+  Future<void> _imeFinishComposingText() async {
+    if (_isDisposed || !_channelsReady) return;
+    return _broswerChannel.invokeMethod('imeFinishComposingText');
+  }
+
+  Future<void> _imeCancelComposition() async {
+    if (_isDisposed || !_channelsReady) return;
+    return _broswerChannel.invokeMethod('imeCancelComposition');
   }
 }

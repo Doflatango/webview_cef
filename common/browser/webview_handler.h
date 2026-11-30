@@ -7,6 +7,7 @@
 #pragma once
 
 #include "include/cef_client.h"
+#include "include/cef_focus_handler.h"
 #include "include/wrapper/cef_message_router.h"
 #include "texture_handler.h"
 #include <flutter/method_channel.h>
@@ -16,6 +17,10 @@
 #include <flutter/method_result.h>
 
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <vector>
 
 namespace
 {
@@ -34,6 +39,8 @@ constexpr auto kEventLoadEnd = "loadEnd";
 constexpr auto kEventLoadError = "loadError";
 constexpr auto kEventIMEComposionPositionChanged = "imeComposionPositionChanged";
 constexpr auto kEventAsyncChannelMessage = "asyncChannelMessage";
+constexpr auto kEventTakeFocus = "takeFocus";
+constexpr auto kEventTextInputModeChanged = "textInputModeChanged";
 
 constexpr auto kErrorInvalidArguments = "InvalidArguments";
 
@@ -41,23 +48,30 @@ constexpr auto kErrorInvalidArguments = "InvalidArguments";
 
 class WebviewHandler : public CefClient,
 public CefDisplayHandler,
+public CefFocusHandler,
 public CefLifeSpanHandler,
 public CefLoadHandler,
 public CefRenderHandler,
 public CefRequestHandler {
 public:
-    std::shared_ptr<TextureHandler> texture_handler;
-    std::function<void(const void*, int32_t width, int32_t height)> onPaintCallback;
+    using PlatformTaskRunner = std::function<void(std::function<void()>)>;
+
     std::function<void()> onBrowserClose;
-    std::function<void (CefRefPtr<CefBrowser> browser,
-                        const CefRange& selection_range,
-                        const CefRenderHandler::RectList& character_bounds)> onImeCompositionRangeChangedCallback;
+    std::function<void(WebviewHandler* handler)> onImePositionChangedCallback;
+    std::function<void(WebviewHandler* handler)> onFocusLostCallback;
 
     explicit WebviewHandler(flutter::BinaryMessenger* messenger, int browser_id, float dpi);
     ~WebviewHandler();
 
+    static void SetPlatformTaskRunner(PlatformTaskRunner runner);
+    static void PostToPlatformThread(std::function<void()> task);
+    static void PostToCefUiThread(std::function<void()> task);
+
     // CefClient methods:
     virtual CefRefPtr<CefDisplayHandler> GetDisplayHandler() override {
+        return this;
+    }
+    virtual CefRefPtr<CefFocusHandler> GetFocusHandler() override {
         return this;
     }
     virtual CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler() override {
@@ -65,6 +79,7 @@ public:
     }
     virtual CefRefPtr<CefLoadHandler> GetLoadHandler() override { return this; }
     virtual CefRefPtr<CefRenderHandler> GetRenderHandler() override { return this; }
+    virtual CefRefPtr<CefRequestHandler> GetRequestHandler() override { return this; }
     virtual bool OnProcessMessageReceived(CefRefPtr<CefBrowser> browser,
                                           CefRefPtr<CefFrame> frame,
                                           CefProcessId source_process,
@@ -95,30 +110,21 @@ public:
                            CefRefPtr<CefFrame> frame,
                            int httpStatusCode) override;
 
+    // CefFocusHandler methods:
+    virtual void OnTakeFocus(CefRefPtr<CefBrowser> browser, bool next) override;
+
     // CefLifeSpanHandler methods:
     virtual void OnAfterCreated(CefRefPtr<CefBrowser> browser) override;
     virtual bool DoClose(CefRefPtr<CefBrowser> browser) override;
     virtual void OnBeforeClose(CefRefPtr<CefBrowser> browser) override;
-    // virtual bool OnBeforePopup(CefRefPtr<CefBrowser> browser,
-    //                            CefRefPtr<CefFrame> frame,
-    //                            const CefString& target_url,
-    //                            const CefString& target_frame_name,
-    //                            CefLifeSpanHandler::WindowOpenDisposition target_disposition,
-    //                            bool user_gesture,
-    //                            const CefPopupFeatures& popupFeatures,
-    //                            CefWindowInfo& windowInfo,
-    //                            CefRefPtr<CefClient>& client,
-    //                            CefBrowserSettings& settings,
-    //                            CefRefPtr<CefDictionaryValue>& extra_info,
-    //                            bool* no_javascript_access) override;
-    
+
     // CefLoadHandler methods:
     virtual void OnLoadError(CefRefPtr<CefBrowser> browser,
                              CefRefPtr<CefFrame> frame,
                              ErrorCode errorCode,
                              const CefString& errorText,
                              const CefString& failedUrl) override;
-    
+
     // CefRenderHandler methods:
     virtual void GetViewRect(CefRefPtr<CefBrowser> browser, CefRect& rect) override;
     virtual void OnPaint(CefRefPtr<CefBrowser> browser, PaintElementType type, const RectList& dirtyRects, const void* buffer, int width, int height) override;
@@ -134,7 +140,8 @@ public:
     virtual void OnImeCompositionRangeChanged(CefRefPtr<CefBrowser> browser,
                                               const CefRange& selection_range,
                                               const CefRenderHandler::RectList& character_bounds) override;
-
+    virtual void OnVirtualKeyboardRequested(CefRefPtr<CefBrowser> browser,
+                                            TextInputMode input_mode) override;
 
     // CefRequestHandler methods:
     bool OnBeforeBrowse(CefRefPtr<CefBrowser> browser,
@@ -153,11 +160,15 @@ public:
     // Returns true if the Chrome runtime is enabled.
     static bool IsChromeRuntimeEnabled();
 
-    void sendScrollEvent(int x, int y, int deltaX, int deltaY);
+    void sendScrollEvent(int x, int y, int deltaX, int deltaY, uint32_t modifiers = 0);
     void changeSize(float a_dpi, int width, int height);
     void updateViewOffset(int x, int y);
-    void cursorClick(int x, int y, bool up);
-    void cursorMove(int x, int y, bool dragging);
+    void cursorClick(int x, int y, bool up,
+                     CefBrowserHost::MouseButtonType button = CefBrowserHost::MouseButtonType::MBT_LEFT,
+                     int click_count = 1,
+                     uint32_t modifiers = EVENTFLAG_LEFT_MOUSE_BUTTON);
+    void cursorMove(int x, int y, bool dragging, uint32_t modifiers = 0, bool mouse_leave = false);
+    void cancelDragging();
     void sendKeyEvent(CefKeyEvent ev);
     void loadUrl(std::string url);
     std::string getUrl();
@@ -169,6 +180,16 @@ public:
     void stopLoad();
     void openDevTools();
 
+    void ImeSetComposition(const CefString& text,
+                           const std::vector<CefCompositionUnderline>& underlines,
+                           const CefRange& replacement_range,
+                           const CefRange& selection_range);
+    void ImeCommitText(const CefString& text,
+                       const CefRange& replacement_range,
+                       int relative_cursor_pos);
+    void ImeFinishComposingText(bool keep_selection);
+    void ImeCancelComposition();
+
     void PrintToPDF(std::string path, const CefPdfPrintSettings& settings, std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 
     // Returns texture_id
@@ -176,17 +197,40 @@ public:
     void DeattachView();
     void Invalidate();
 
-    static const CefRefPtr<CefBrowser> CurrentFocusedBrowser();
+    // Host window focus/activation synchronization
+    void OnHostWindowActiveChanged(bool active);
+
+    // Accessors for platform layer
+    CefRefPtr<CefBrowser> GetBrowser() const;
+    bool IsFocused() const;
+    bool IsAllowShortcutZoom() const;
+    bool IsAllowDragging() const;
+    bool HasImeCaretRect() const;
+    CefRect GetImeCaretRectInDevicePixels() const;
+
+    static CefRefPtr<WebviewHandler> CurrentFocusedHandler();
+    static CefRefPtr<CefBrowser> CurrentFocusedBrowser();
+    static void NotifyHostWindowActiveChanged(bool active);
+    static void SetGlobalImePositionCallback(std::function<void(WebviewHandler*)> cb);
+    static void SetGlobalFocusLostCallback(std::function<void(WebviewHandler*)> cb);
 
 private:
+    mutable std::mutex state_mutex_;
     uint32_t width_ = 1;
     uint32_t height_ = 1;
     int x_ = 0;
     int y_ = 0;
-    float dpi_ = 1.0;
+    float dpi_ = 1.0f;
     bool is_dragging_ = false;
     bool is_focused_ = false;
-    CefRect _prevIMEPosition = CefRect();
+    bool host_window_active_ = true;
+    bool allow_shortcut_zoom_ = false;
+    bool allow_dragging_ = true;
+    bool has_ime_caret_rect_ = false;
+    CefRect ime_caret_rect_ = CefRect();
+
+    mutable std::mutex paint_mutex_;
+    std::shared_ptr<TextureHandler> texture_handler_;
 
     CefRefPtr<CefBrowser> browser_;
     std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> browser_channel_;
@@ -199,31 +243,26 @@ private:
 
     void Focus();
     void Unfocus();
+    void ClearBrowserFocusState();
+    void ReleaseTextureHandler();
 
     void HandleMethodCall(
       const flutter::MethodCall<flutter::EncodableValue> &method_call,
       std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result);
 
     template <typename T>
-    void EmitEvent(const std::string eventType, const T& value) {
-        if (event_sink_) {
-            const auto event = flutter::EncodableValue(flutter::EncodableMap{
-                {flutter::EncodableValue(kEventType), flutter::EncodableValue(eventType)},
-                {flutter::EncodableValue(kEventValue), flutter::EncodableValue(value)},
-            });
-            event_sink_->Success(event);
-        }
+    void EmitEvent(const std::string& eventType, const T& value) {
+        const auto event = flutter::EncodableValue(flutter::EncodableMap{
+            {flutter::EncodableValue(kEventType), flutter::EncodableValue(eventType)},
+            {flutter::EncodableValue(kEventValue), flutter::EncodableValue(value)},
+        });
+        EmitRawEvent(event);
     }
 
-    void EmitAsyncChannelMessage(const flutter::EncodableValue value) {
-        if (event_sink_) {
-            const auto event = flutter::EncodableValue(flutter::EncodableMap{
-                {flutter::EncodableValue(kEventType), flutter::EncodableValue(kEventAsyncChannelMessage)},
-                {flutter::EncodableValue(kEventValue), value},
-            });
-            event_sink_->Success(event);
-        }
-    }
+    void EmitRawEvent(flutter::EncodableValue event);
+    void EmitAsyncChannelMessage(const flutter::EncodableValue& value);
+    void InvokeBrowserMethod(const std::string& method,
+                             std::unique_ptr<flutter::EncodableValue> args);
 
     // Include the default reference counting implementation.
     IMPLEMENT_REFCOUNTING(WebviewHandler);

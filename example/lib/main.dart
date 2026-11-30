@@ -58,6 +58,21 @@ class _MyAppState extends State<MyApp> with SingleTickerProviderStateMixin {
           length: tabs.length,
           child: Scaffold(
             appBar: AppBar(
+              leading: PopupMenuButton(
+                icon: const Icon(Icons.add_to_photos),
+                itemBuilder: (BuildContext context) {
+                  return [
+                    PopupMenuItem(
+                      child: const Text('New Tab'),
+                      onTap: () => AppController.instance.newTab(),
+                    ),
+                    PopupMenuItem(
+                      child: const Text('New Tab(Hidden)'),
+                      onTap: () => AppController.instance.newTab(hidden: true),
+                    ),
+                  ];
+                },
+              ),
               title: TabBar(
                 indicator: null,
                 tabs: tabs.map((t) {
@@ -85,22 +100,9 @@ class _MyAppState extends State<MyApp> with SingleTickerProviderStateMixin {
                   );
                 }).toList(),
               ),
-              actions: [
-                PopupMenuButton(
-                  itemBuilder: (BuildContext context) {
-                    return [
-                      PopupMenuItem(
-                        child: const Text('New Tab'),
-                        onTap: () => AppController.instance.newTab(),
-                      ),
-                      PopupMenuItem(
-                        child: const Text('New Tab(Hidden)'),
-                        onTap: () => AppController.instance.newTab(hidden: true),
-                      ),
-                    ];
-                  },
-                ),
-              ],
+              // actions: [
+              //   ,
+              // ],
             ),
             body: TabBarView(
               children: tabs.map((t) {
@@ -163,7 +165,7 @@ class _BrowserViewState extends State<BrowserView> with AutomaticKeepAliveClient
 
   // Platform messages are asynchronous, so we initialize in an async method.
   Future<void> initPlatformState() async {
-    _textController.text = 'https://flutter.dev';
+    _textController.text = 'https://baidu.com';
 
     _controller.onTitleChanged = (s) => widget.webViewTabController.title = s;
     _controller.onUrlChanged = (url) => _textController.text = url;

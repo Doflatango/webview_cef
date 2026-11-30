@@ -43,9 +43,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   while (::GetMessage(&msg, nullptr, 0, 0)) {
     ::TranslateMessage(&msg);
     ::DispatchMessage(&msg);
-
-    // Add this line to enable CEF keybord input
-    ProcessMessageForCEF(msg.message, msg.wParam, msg.lParam);
   }
 
   ::CoUninitialize();

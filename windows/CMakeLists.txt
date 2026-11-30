@@ -67,6 +67,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third/cef)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../common)
 
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin
+imm32 comctl32
 debug ${CMAKE_CURRENT_SOURCE_DIR}/cefbins/debug/libcef.lib
 debug ${CMAKE_CURRENT_SOURCE_DIR}/cefbins/debug/libcef_dll_wrapper.lib
 optimized ${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/libcef.lib

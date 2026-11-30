@@ -15,6 +15,15 @@ part 'async_channel_message.dart';
 part 'text_input.dart';
 part 'webview_controller.dart';
 
+// CEF cef_event_flags_t bitmask values.
+const int _kCefEventFlagShiftDown = 1 << 1;
+const int _kCefEventFlagControlDown = 1 << 2;
+const int _kCefEventFlagAltDown = 1 << 3;
+const int _kCefEventFlagLeftMouseButton = 1 << 4;
+const int _kCefEventFlagMiddleMouseButton = 1 << 5;
+const int _kCefEventFlagRightMouseButton = 1 << 6;
+const int _kCefEventFlagCommandDown = 1 << 7;
+
 class WebView extends StatefulWidget {
   final WebViewController controller;
 
@@ -26,24 +35,72 @@ class WebView extends StatefulWidget {
 
 class WebViewState extends State<WebView> with _WebViewTextInput {
   final GlobalKey _key = GlobalKey();
-  final _focusNode = FocusNode();
+  final _focusNode = FocusNode(debugLabel: 'webview cef');
+
+  // Track pointer button down -> up mapping and multi-click state.
+  final Map<int, int> _pointerButtons = <int, int>{};
+  final Map<int, int> _pointerClickCounts = <int, int>{};
+  DateTime? _lastClickTime;
+  Offset? _lastClickPosition;
+  int _lastClickButton = -1;
+  int _clickCount = 0;
+
+  static const Duration _kDoubleClickInterval = Duration(milliseconds: 500);
+  static const double _kDoubleClickMaxDistance = 4.0;
 
   WebViewController get _controller => widget.controller;
+
+  @override
+  WebViewController get _imeController => _controller;
+
+  void _bindController(WebViewController controller) {
+    controller._onIMEComposionPositionChanged = (x, y, width, height) {
+      final renderObject = _key.currentContext?.findRenderObject();
+      if (renderObject is! RenderBox || !renderObject.attached) return;
+      updateIMEComposionPosition(
+        x,
+        y,
+        width,
+        height,
+        renderObject.localToGlobal(Offset.zero),
+      );
+    };
+
+    controller._onFocusRequested = () {
+      if (mounted && !_focusNode.hasFocus) {
+        _focusNode.requestFocus();
+      }
+    };
+
+    controller._onTakeFocus = (next) {
+      if (!mounted || !_focusNode.hasFocus) return;
+      if (next) {
+        _focusNode.nextFocus();
+      } else {
+        _focusNode.previousFocus();
+      }
+    };
+  }
+
+  void _unbindController(WebViewController controller) {
+    controller._onIMEComposionPositionChanged = null;
+    controller._onFocusRequested = null;
+    controller._onTakeFocus = null;
+  }
 
   @override
   void initState() {
     super.initState();
 
-    _controller._onIMEComposionPositionChanged = (x, y) {
-      final box = _key.currentContext!.findRenderObject() as RenderBox;
-      updateIMEComposionPosition(x, y, box.localToGlobal(Offset.zero));
-    };
+    _bindController(_controller);
 
     if (_controller.isHeadless) _controller.attachView();
 
     /// Update the widget once the browser being ready
     _controller.ready.then((_) {
+      if (!mounted) return;
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
         _reportSurfaceSize(context);
         setState(() {});
       });
@@ -55,17 +112,86 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
     super.didUpdateWidget(oldWidget);
 
     if (_controller != oldWidget.controller) {
-      oldWidget.controller.deattachView();
+      final hadFocus = _focusNode.hasFocus;
+      _unbindController(oldWidget.controller);
+      if (hadFocus) {
+        unawaited(oldWidget.controller._unfocus());
+      }
+      unawaited(oldWidget.controller.deattachView());
+
+      _bindController(_controller);
+      if (_controller.isHeadless) {
+        unawaited(_controller.attachView());
+      }
+      if (hadFocus) {
+        unawaited(_controller._focusNative());
+      }
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _reportSurfaceSize(context);
+      });
     }
   }
 
   @override
   void dispose() {
     detachTextInputClient();
-    _controller._onIMEComposionPositionChanged = null;
-    _controller.deattachView();
+    _unbindController(_controller);
+    unawaited(_controller._unfocus());
+    if (!_controller.isHeadless) {
+      unawaited(_controller.deattachView());
+    }
     _focusNode.dispose();
     super.dispose();
+  }
+
+  int _currentModifiers([int pointerButtons = 0]) {
+    int mods = 0;
+    final keyboard = HardwareKeyboard.instance;
+    if (keyboard.isShiftPressed) mods |= _kCefEventFlagShiftDown;
+    if (keyboard.isControlPressed) mods |= _kCefEventFlagControlDown;
+    if (keyboard.isAltPressed) mods |= _kCefEventFlagAltDown;
+    if (keyboard.isMetaPressed) mods |= _kCefEventFlagCommandDown;
+
+    if ((pointerButtons & kPrimaryMouseButton) != 0) {
+      mods |= _kCefEventFlagLeftMouseButton;
+    }
+    if ((pointerButtons & kMiddleMouseButton) != 0) {
+      mods |= _kCefEventFlagMiddleMouseButton;
+    }
+    if ((pointerButtons & kSecondaryMouseButton) != 0) {
+      mods |= _kCefEventFlagRightMouseButton;
+    }
+    return mods;
+  }
+
+  int _resolveMouseButton(int buttons) {
+    if ((buttons & kSecondaryMouseButton) != 0) return 1; // MBT_RIGHT
+    if ((buttons & kMiddleMouseButton) != 0) return 2; // MBT_MIDDLE
+    return 0; // MBT_LEFT
+  }
+
+  int _computeClickCount(int button, Offset position) {
+    final now = DateTime.now();
+    if (_lastClickTime != null &&
+        _lastClickPosition != null &&
+        _lastClickButton == button &&
+        now.difference(_lastClickTime!) <= _kDoubleClickInterval &&
+        (position - _lastClickPosition!).distance <= _kDoubleClickMaxDistance) {
+      _clickCount = (_clickCount % 3) + 1;
+    } else {
+      _clickCount = 1;
+    }
+    _lastClickTime = now;
+    _lastClickPosition = position;
+    _lastClickButton = button;
+    return _clickCount;
+  }
+
+  int _roundScrollDelta(double value) {
+    if (value == 0) return 0;
+    final rounded = value.round();
+    if (rounded != 0) return rounded;
+    return value > 0 ? 1 : -1;
   }
 
   @override
@@ -73,7 +199,6 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
     return SizedBox.expand(key: _key, child: _buildInner());
   }
 
-  bool _controlKeyDown = false;
   Widget _buildInner() {
     return NotificationListener<SizeChangedLayoutNotification>(
       onNotification: (notification) {
@@ -87,49 +212,96 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
           autofocus: false,
           onFocusChange: (focused) {
             if (focused) {
+              _reportSurfaceSize(context);
               attachTextInputClient(context);
-              _controller.focus();
+              unawaited(_controller._focusNative());
             } else {
               detachTextInputClient();
-              _controller._unfocus();
+              unawaited(_controller._unfocus());
             }
           },
           onKeyEvent: _handleKeyEvent,
           child: Listener(
+            behavior: HitTestBehavior.opaque,
             onPointerHover: (ev) {
-              _controller._cursorMove(ev.localPosition);
+              _controller._cursorMove(
+                ev.localPosition,
+                modifiers: _currentModifiers(ev.buttons),
+              );
             },
-            onPointerDown: (ev) async {
-              _controller._cursorClickDown(ev.localPosition);
-
+            onPointerDown: (ev) {
+              // Apply focus synchronously before this PointerDownEvent bubbles
+              // to TapRegionSurface (e.g. TextField.onTapOutside -> unfocus()),
+              // otherwise the previous TextField's unfocus() would overwrite
+              // FocusManager._markedForFocus and force a second click.
+              // Applying synchronously also guarantees native focus() is sent
+              // strictly before cursorClickDown().
               if (!_focusNode.hasFocus) {
-                /// Fixes for getting focus immediately.
-                await Future<void>.delayed(const Duration(milliseconds: 1));
-                if (mounted) FocusScope.of(context).requestFocus(_focusNode);
+                _focusNode.requestFocus();
+                FocusManager.instance.applyFocusChangesIfNeeded();
               }
+              final button = _resolveMouseButton(ev.buttons);
+              final clickCount = _computeClickCount(button, ev.localPosition);
+              _pointerButtons[ev.pointer] = button;
+              _pointerClickCounts[ev.pointer] = clickCount;
+              _controller._cursorClickDown(
+                ev.localPosition,
+                button: button,
+                clickCount: clickCount,
+                modifiers: _currentModifiers(ev.buttons),
+              );
             },
             onPointerUp: (ev) {
-              _controller._cursorClickUp(ev.localPosition);
+              final button = _pointerButtons.remove(ev.pointer) ?? 0;
+              final clickCount = _pointerClickCounts.remove(ev.pointer) ?? 1;
+              _controller._cursorClickUp(
+                ev.localPosition,
+                button: button,
+                clickCount: clickCount,
+                modifiers: _currentModifiers(ev.buttons),
+              );
+            },
+            onPointerCancel: (ev) {
+              _pointerButtons.remove(ev.pointer);
+              _pointerClickCounts.remove(ev.pointer);
+              _controller._cursorCancel();
             },
             onPointerMove: (ev) {
-              _controller._cursorDragging(ev.localPosition);
+              _controller._cursorDragging(
+                ev.localPosition,
+                modifiers: _currentModifiers(ev.buttons),
+              );
             },
             onPointerSignal: (signal) {
               if (signal is PointerScrollEvent) {
-                var dy = signal.scrollDelta.dy.round();
+                var dx = _roundScrollDelta(signal.scrollDelta.dx);
+                var dy = _roundScrollDelta(signal.scrollDelta.dy);
                 if (_shouldUpdateZoomLevel()) {
-                  _controller._increaseZoomLevel(dy > 0 ? -kZoomLevelUnit : kZoomLevelUnit);
+                  _controller._increaseZoomLevel(
+                    dy > 0 ? -kZoomLevelUnit : kZoomLevelUnit,
+                  );
                   return;
                 }
 
-                if (!Platform.isMacOS) dy = -dy;
-                _controller._setScrollDelta(signal.localPosition,
-                    signal.scrollDelta.dx.round(), dy);
+                if (!Platform.isMacOS) {
+                  dx = -dx;
+                  dy = -dy;
+                }
+                _controller._setScrollDelta(
+                  signal.localPosition,
+                  dx,
+                  dy,
+                  modifiers: _currentModifiers(signal.buttons),
+                );
               }
             },
             onPointerPanZoomUpdate: (event) {
-              _controller._setScrollDelta(event.localPosition,
-                  event.panDelta.dx.round(), event.panDelta.dy.round());
+              _controller._setScrollDelta(
+                event.localPosition,
+                _roundScrollDelta(event.panDelta.dx),
+                _roundScrollDelta(event.panDelta.dy),
+                modifiers: _currentModifiers(),
+              );
             },
             child: ValueListenableBuilder<CursorType>(
               valueListenable: _controller._cursorType,
@@ -142,6 +314,12 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
               builder: (context, value, child) {
                 return MouseRegion(
                   cursor: value.transform,
+                  onExit: (ev) {
+                    _controller._cursorLeave(
+                      ev.localPosition,
+                      modifiers: _currentModifiers(ev.buttons),
+                    );
+                  },
                   child: child,
                 );
               },
@@ -153,42 +331,68 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
-    if (event.logicalKey == LogicalKeyboardKey.controlLeft || event.logicalKey == LogicalKeyboardKey.controlRight) {
-      if (event is KeyDownEvent) {
-        _controlKeyDown = true;
-      } else if (event is KeyUpEvent) {
-        _controlKeyDown = false;
-      }
+    final keyboard = HardwareKeyboard.instance;
+
+    // Allow OS-level window close / quit shortcuts to propagate normally.
+    if (Platform.isWindows &&
+        keyboard.isAltPressed &&
+        event.logicalKey == LogicalKeyboardKey.f4) {
       return KeyEventResult.ignored;
-    } else if (event.logicalKey == LogicalKeyboardKey.equal) {
-      if (_shouldUpdateZoomLevel()) {
-        _controller._increaseZoomLevel(kZoomLevelUnit);
+    }
+    if (Platform.isMacOS &&
+        keyboard.isMetaPressed &&
+        event.logicalKey == LogicalKeyboardKey.keyQ) {
+      return KeyEventResult.ignored;
+    }
+
+    if (_shouldUpdateZoomLevel()) {
+      final isZoomIn = event.logicalKey == LogicalKeyboardKey.equal ||
+          event.logicalKey == LogicalKeyboardKey.add ||
+          event.logicalKey == LogicalKeyboardKey.numpadAdd;
+      final isZoomOut = event.logicalKey == LogicalKeyboardKey.minus ||
+          event.logicalKey == LogicalKeyboardKey.numpadSubtract;
+
+      if (isZoomIn) {
+        if (event is KeyDownEvent || event is KeyRepeatEvent) {
+          _controller._increaseZoomLevel(kZoomLevelUnit);
+        }
         return KeyEventResult.handled;
       }
-    } else if (event.logicalKey == LogicalKeyboardKey.minus) {
-      if (_shouldUpdateZoomLevel()) {
-        _controller._increaseZoomLevel(-kZoomLevelUnit);
+      if (isZoomOut) {
+        if (event is KeyDownEvent || event is KeyRepeatEvent) {
+          _controller._increaseZoomLevel(-kZoomLevelUnit);
+        }
         return KeyEventResult.handled;
       }
+    }
+
+    // Consume keys while WebView is focused so Flutter does not steal Tab focus
+    // traversal, trigger conflicting Shortcuts/Actions, or dispatch duplicate
+    // WM_CHAR events to TextInputPlugin.
+    if (Platform.isWindows) {
+      return KeyEventResult.handled;
     }
 
     return KeyEventResult.ignored;
   }
 
   static const kZoomLevelUnit = 0.25;
-  bool _shouldUpdateZoomLevel() => _controller.allowShortcutZoom && _controlKeyDown;
+  bool _shouldUpdateZoomLevel() =>
+      _controller.allowShortcutZoom &&
+      HardwareKeyboard.instance.isControlPressed &&
+      !HardwareKeyboard.instance.isAltPressed;
 
   void _reportSurfaceSize(BuildContext context) async {
     final box = _key.currentContext?.findRenderObject() as RenderBox?;
-    if (box != null) {
+    if (box != null && box.attached) {
       final dpi = MediaQuery.of(context).devicePixelRatio;
       await _controller.ready;
+      if (!mounted || !box.attached) return;
       final translation = box.getTransformTo(null).getTranslation();
       unawaited(_controller._setSize(
         dpi,
         Size(box.size.width, box.size.height),
         Offset(translation.x, translation.y),
-        // box.localToGlobal(Offset.zero),
       ));
     }
   }
