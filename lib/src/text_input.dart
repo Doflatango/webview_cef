@@ -11,9 +11,9 @@ mixin _WebViewTextInput implements DeltaTextInputClient {
 
   TextInputConnection? _textInputConnection;
 
-  attachTextInputClient() {
+  attachTextInputClient(BuildContext context) {
     _textInputConnection?.close();
-    _textInputConnection = TextInput.attach(this, const TextInputConfiguration(enableDeltaModel: true));
+    _textInputConnection = TextInput.attach(this, TextInputConfiguration(viewId: View.of(context).viewId, enableDeltaModel: true));
   }
 
   detachTextInputClient() {
@@ -33,22 +33,28 @@ mixin _WebViewTextInput implements DeltaTextInputClient {
       if (d is TextEditingDeltaInsertion) {
         // composing text
         if (d.composing.isValid) {
-          _composingText += d.textInserted;
-          _pluginChannel.invokeMethod('imeSetComposition', _composingText);
+          if (d.selection.isCollapsed && d.selection.baseOffset == 0) {
+            _pluginChannel.invokeMethod('imeCommitText', d.textInserted);
+          } else {
+            _composingText += d.textInserted;
+            _pluginChannel.invokeMethod('imeSetComposition', _composingText);
+          }
         }
       } else if (d is TextEditingDeltaReplacement) {
         if (d.composing.isValid) {
           // _composingText = d.replacementText;
-          _pluginChannel.invokeMethod('imeCommitText', d.replacementText);
+          _pluginChannel.invokeMethod('imeSetComposition', d.replacementText);
         }
       } else if (d is TextEditingDeltaNonTextUpdate) {
+        _pluginChannel.invokeMethod('imeFinishComposingText');
         if (_composingText.isNotEmpty) {
-          // _pluginChannel.invokeMethod('imeCommitText', _composingText);
           _composingText = '';
         }
+      } else if (d is TextEditingDeltaDeletion) {
+
       }
     }
-  }
+  } 
 
   @override
   didChangeInputControl(TextInputControl? oldControl, TextInputControl? newControl) {}

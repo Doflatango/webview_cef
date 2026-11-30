@@ -86,8 +86,8 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
           focusNode: _focusNode,
           autofocus: false,
           onFocusChange: (focused) {
-            if (_focusNode.hasFocus) {
-              attachTextInputClient();
+            if (focused) {
+              attachTextInputClient(context);
               _controller.focus();
             } else {
               detachTextInputClient();
