@@ -58,6 +58,7 @@ private:
     void HandleImeComposition(HWND hwnd, LPARAM lparam, WebviewHandler* handler);
     void UpdateImeCandidateWindow(WebviewHandler* handler);
     void OnHandlerFocusLost(WebviewHandler* handler);
+    void CompleteSystemImeComposition(WebviewHandler* handler);
     void CancelSystemImeComposition();
     void ReleasePressedKeys(WebviewHandler* handler);
 

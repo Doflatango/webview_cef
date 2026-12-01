@@ -1,4 +1,5 @@
-// Copyright (c) 2012 Google Inc. All rights reserved.
+// Copyright (c) 2024 Marshall A. Greenblatt. Portions copyright (c) 2024
+// Google Inc. All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions are
@@ -27,27 +28,31 @@
 // (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 // OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-// Do not include this header file directly. Use base/memory/scoped_policy.h
-// instead.
+#ifndef CEF_INCLUDE_BASE_CEF_IS_COMPLETE_H_
+#define CEF_INCLUDE_BASE_CEF_IS_COMPLETE_H_
+#pragma once
 
-#ifndef CEF_INCLUDE_BASE_INTERNAL_CEF_SCOPED_POLICY_H_
-#define CEF_INCLUDE_BASE_INTERNAL_CEF_SCOPED_POLICY_H_
+#if defined(USING_CHROMIUM_INCLUDES)
+// When building CEF include the Chromium header directly.
+#include "base/types/is_complete.h"
+#else  // !USING_CHROMIUM_INCLUDES
+// The following is substantially similar to the Chromium implementation.
+// If the Chromium implementation diverges the below implementation should be
+// updated to match.
+
+#include <type_traits>
 
 namespace base {
-namespace scoped_policy {
 
-// Defines the ownership policy for a scoped object.
-enum OwnershipPolicy {
-  // The scoped object takes ownership of an object by taking over an existing
-  // ownership claim.
-  ASSUME,
+/// True if `T` is completely defined.
+template <typename T>
+concept IsComplete = requires { sizeof(T); } ||
+                     // Function types must be included explicitly since you
+                     // cannot apply `sizeof()` to a function type.
+                     std::is_function_v<std::remove_cvref_t<T>>;
 
-  // The scoped object will retain the object and any initial ownership is
-  // not changed.
-  RETAIN
-};
-
-}  // namespace scoped_policy
 }  // namespace base
 
-#endif  // CEF_INCLUDE_BASE_INTERNAL_CEF_SCOPED_POLICY_H_
+#endif  // !USING_CHROMIUM_INCLUDES
+
+#endif  // CEF_INCLUDE_BASE_CEF_IS_COMPLETE_H_

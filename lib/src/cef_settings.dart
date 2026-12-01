@@ -5,6 +5,9 @@ part of webview;
 final CefSettings GlobalCefSettings = CefSettings();
 
 class CefSettings {
+  /// The bundled CEF major version on Windows.
+  static const String kCefVersion = '158';
+
   /// The location where data for the global browser cache will be stored on
   /// disk. If this value is non-empty then it must be an absolute path that is
   /// either equal to or a child directory of [CefSettings.rootCachePath]. If
@@ -12,9 +15,9 @@ class CefSettings {
   /// in-memory caches are used for storage and no data is persisted to disk.
   /// HTML5 databases such as localStorage will only persist across sessions if a
   /// cache path is specified. Can be overridden for individual CefRequestContext
-  /// instances via the CefRequestContextSettings.cache_path value. When using
-  /// the Chrome runtime the "default" profile will be used if [cachePath] and
-  /// [rootCachePath] have the same value.
+  /// instances via the CefRequestContextSettings.cache_path value. Any child
+  /// directory value will be ignored and the "default" profile (also a child
+  /// directory) will be used instead.
   String? cachePath;
 
   /// The root directory that all [CefSettings.cachePath] and

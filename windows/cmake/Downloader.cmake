@@ -1,37 +1,32 @@
-function(extract_file filename extract_dir)
-    message(STATUS "${filename} will extract to ${extract_dir} ...")
-
-    set(temp_dir ${CMAKE_BINARY_DIR}/tmp_for_extract.dir)
-    if(EXISTS ${temp_dir})
-        file(REMOVE_RECURSE ${temp_dir})
-    endif()
-    file(MAKE_DIRECTORY ${temp_dir})
-    execute_process(COMMAND ${CMAKE_COMMAND} -E tar -xf ${filename}
-            WORKING_DIRECTORY ${temp_dir})
-
-    file(GLOB contents "${temp_dir}/*")
-    list(LENGTH contents n)
-    if(NOT n EQUAL 1 OR NOT IS_DIRECTORY "${contents}")
-        set(contents "${temp_dir}")
-    endif()
-
-    get_filename_component(contents ${contents} ABSOLUTE)
-
-    file(INSTALL "${contents}/" DESTINATION ${extract_dir})
-    
-    file(REMOVE_RECURSE ${temp_dir})
-endfunction()
-
-function(download_file url filename)
-  message(STATUS "Download ${url} to ${filename} ...")
-  file(DOWNLOAD ${url} ${filename} SHOW_PROGRESS)
-endfunction()
+# Expected CEF Windows x64 version matching windows/third/cef/include/.
+set(WEBVIEW_CEF_WINDOWS_VERSION "158.0.6+g23f1736+chromium-158.0.8127.89")
 
 function(preparePrebuiltFiles)
-    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cefbins/debug")
-        download_file(https://github.com/hlwhl/webview_cef/releases/download/prebuilt_cef_bin/webview_cef_bin_0.0.1_101.0.18+chromium-101.0.4951.67_windows64.zip ${CMAKE_CURRENT_SOURCE_DIR}/prebuilt.zip)
-        file(MAKE_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/cefbins)
-        extract_file(${CMAKE_CURRENT_SOURCE_DIR}/prebuilt.zip ${CMAKE_CURRENT_SOURCE_DIR}/cefbins)
-        file(REMOVE_RECURSE ${CMAKE_CURRENT_SOURCE_DIR}/prebuilt.zip)
+    set(required_files
+        "debug/libcef.lib"
+        "debug/libcef_dll_wrapper.lib"
+        "debug/bin/libcef.dll"
+        "release/libcef.lib"
+        "release/libcef_dll_wrapper.lib"
+        "release/bin/libcef.dll"
+        "resources/icudtl.dat"
+        "resources/resources.pak"
+    )
+
+    set(missing_files "")
+    foreach(rel_path IN LISTS required_files)
+        if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/cefbins/${rel_path}")
+            list(APPEND missing_files "${rel_path}")
+        endif()
+    endforeach()
+
+    if(missing_files)
+        string(JOIN ", " missing_list ${missing_files})
+        message(FATAL_ERROR
+            "Missing prebuilt CEF files in ${CMAKE_CURRENT_SOURCE_DIR}/cefbins/ (${missing_list}). "
+            "Please download CEF ${WEBVIEW_CEF_WINDOWS_VERSION} (windows64 Standard Distribution) "
+            "from https://cef-builds.spotifycdn.com/index.html, build libcef_dll_wrapper "
+            "(Debug=/MDd, Release=/MD, USE_SANDBOX=OFF, api_version=15800), and populate "
+            "windows/cefbins/{debug,release,resources}/.")
     endif()
 endfunction()

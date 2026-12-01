@@ -1,4 +1,4 @@
-// Copyright (c) 2024 Marshall A. Greenblatt. All rights reserved.
+// Copyright (c) 2026 Marshall A. Greenblatt. All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions are
@@ -33,12 +33,16 @@
 // by hand. See the translator.README.txt file in the tools directory for
 // more information.
 //
-// $hash=56ad161a75ca5083812e11959053abbcafbb9a5d$
+// $hash=36b44e82b6c487310ba4e291a790d03f41fd9d04$
 //
 
 #ifndef CEF_INCLUDE_CAPI_CEF_BROWSER_PROCESS_HANDLER_CAPI_H_
 #define CEF_INCLUDE_CAPI_CEF_BROWSER_PROCESS_HANDLER_CAPI_H_
 #pragma once
+
+#if defined(BUILDING_CEF_SHARED)
+#error This file cannot be included DLL-side
+#endif
 
 #include "include/capi/cef_base_capi.h"
 #include "include/capi/cef_client_capi.h"
@@ -55,6 +59,8 @@ extern "C" {
 /// Structure used to implement browser process callbacks. The functions of this
 /// structure will be called on the browser process main thread unless otherwise
 /// indicated.
+///
+/// NOTE: This struct is allocated client-side.
 ///
 typedef struct _cef_browser_process_handler_t {
   ///
@@ -138,9 +144,18 @@ typedef struct _cef_browser_process_handler_t {
   /// CefDoMessageLoopWork). This callback should schedule a
   /// cef_do_message_loop_work() call to happen on the main (UI) thread.
   /// |delay_ms| is the requested delay in milliseconds. If |delay_ms| is <= 0
-  /// then the call should happen reasonably soon. If |delay_ms| is > 0 then the
-  /// call should be scheduled to happen after the specified delay and any
-  /// currently pending scheduled call should be cancelled.
+  /// then the call should happen reasonably soon. If |delay_ms| is > 0 then
+  /// replace any pending scheduled call with a call after the specified delay
+  /// or after the application's maximum pumping interval, whichever is shorter.
+  ///
+  /// The application must also schedule cef_do_message_loop_work() calls when
+  /// no callback is received. Scheduling callbacks do not provide a complete
+  /// sequence of requests for processing all CEF work. A maximum pumping
+  /// interval of approximately 33 milliseconds between calls (30 calls per
+  /// second) is recommended. Marshal scheduling requests to the main
+  /// application thread and avoid recursively calling
+  /// cef_do_message_loop_work(); defer additional work until the active call
+  /// returns.
   ///
   void(CEF_CALLBACK* on_schedule_message_pump_work)(
       struct _cef_browser_process_handler_t* self,

@@ -616,11 +616,23 @@ void WebviewHandler::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
 
 // Returns texture_id
 int64_t WebviewHandler::AttachView() {
-    std::lock_guard<std::mutex> lock(paint_mutex_);
-    if (!texture_handler_) {
-        texture_handler_ = TextureHandler::Create();
+    int64_t tid = -1;
+    bool created = false;
+    {
+        std::lock_guard<std::mutex> lock(paint_mutex_);
+        if (!texture_handler_) {
+            texture_handler_ = TextureHandler::Create();
+            created = true;
+        }
+        tid = texture_handler_->texture_id();
     }
-    return texture_handler_->texture_id();
+    if (created && GetBrowser()) {
+        // Trigger an immediate OSR repaint so the newly created texture buffer
+        // receives the current frame even when the page is static and view size
+        // has not changed since DeattachView().
+        Invalidate();
+    }
+    return tid;
 }
 
 void WebviewHandler::ReleaseTextureHandler() {
@@ -694,10 +706,6 @@ void WebviewHandler::OnLoadError(CefRefPtr<CefBrowser> browser,
                                 const CefString& failedUrl) {
     CEF_REQUIRE_UI_THREAD();
 
-    // Allow Chrome to show the error page.
-    if (IsChromeRuntimeEnabled())
-        return;
-
     // Don't display an error for downloaded files.
     if (errorCode == ERR_ABORTED)
         return;
@@ -719,17 +727,6 @@ void WebviewHandler::CloseAllBrowsers(bool force_close) {
             browser->GetHost()->CloseBrowser(force_close);
         }
     });
-}
-
-// static
-bool WebviewHandler::IsChromeRuntimeEnabled() {
-    static int value = -1;
-    if (value == -1) {
-        CefRefPtr<CefCommandLine> command_line =
-        CefCommandLine::GetGlobalCommandLine();
-        value = command_line->HasSwitch("enable-chrome-runtime") ? 1 : 0;
-    }
-    return value == 1;
 }
 
 void WebviewHandler::sendScrollEvent(int x, int y, int deltaX, int deltaY, uint32_t modifiers) {
@@ -1306,7 +1303,7 @@ void WebviewHandler::HandleMethodCall(
         if (const auto* text = std::get_if<std::string>(method_call.arguments())) {
             CefString cTextStr(*text);
             std::vector<CefCompositionUnderline> underlines;
-            cef_composition_underline_t underline = {};
+            CefCompositionUnderline underline;
             underline.range.from = 0;
             underline.range.to = static_cast<int>(cTextStr.length());
             underline.color = kColorUnderline;
@@ -1407,11 +1404,14 @@ void WebviewHandler::HandleMethodCall(
             printSettings.print_background = *backgrounds_enabled;
         }
 
+        // Dart API specifies pageWidth/pageHeight in microns, whereas CEF 128+
+        // CefPdfPrintSettings.paper_width/paper_height are in inches.
+        constexpr double kMicronsPerInch = 25400.0;
         auto page_width = util::GetIntFromMap(m, "pageWidth");
         auto page_height = util::GetIntFromMap(m, "pageHeight");
-        if (page_width && page_height) {
-            printSettings.paper_width = *page_width;
-            printSettings.paper_height = *page_height;
+        if (page_width && page_height && *page_width > 0 && *page_height > 0) {
+            printSettings.paper_width = static_cast<double>(*page_width) / kMicronsPerInch;
+            printSettings.paper_height = static_cast<double>(*page_height) / kMicronsPerInch;
         }
 
         this->PrintToPDF(*filepath, printSettings, std::move(result));

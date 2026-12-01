@@ -105,7 +105,7 @@ FLUTTER_PLUGIN_EXPORT int InitCEFProcesses() {
 
 	// command_line->AppendSwitch("enable-logging");
 	// command_line->AppendSwitchWithValue("v", "1");
-	CefMainArgs mainArgs;
+	CefMainArgs mainArgs(::GetModuleHandle(nullptr));
 	CefRefPtr<CefApp> app = nullptr;
 	ClientApp::ProcessType process_type = ClientApp::GetProcessType(command_line);
 	if (process_type == ClientApp::BrowserProcess) {

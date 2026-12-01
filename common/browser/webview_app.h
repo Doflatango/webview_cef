@@ -35,7 +35,7 @@ public:
     void OnContextInitialized() override;
     CefRefPtr<CefClient> GetDefaultClient() override;
 
-    void WebviewApp::CreateBrowser(CefRefPtr<WebviewHandler> handler);
+    void CreateBrowser(CefRefPtr<WebviewHandler> handler);
 
 private:
     std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> plugin_channel_;

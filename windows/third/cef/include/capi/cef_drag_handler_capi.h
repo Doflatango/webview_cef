@@ -1,4 +1,4 @@
-// Copyright (c) 2024 Marshall A. Greenblatt. All rights reserved.
+// Copyright (c) 2026 Marshall A. Greenblatt. All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions are
@@ -33,12 +33,16 @@
 // by hand. See the translator.README.txt file in the tools directory for
 // more information.
 //
-// $hash=0723a2a59d46e465ac94f198351dc871f0b35b96$
+// $hash=fc626f23dc8509624363701a9c7c1598ea4e73bd$
 //
 
 #ifndef CEF_INCLUDE_CAPI_CEF_DRAG_HANDLER_CAPI_H_
 #define CEF_INCLUDE_CAPI_CEF_DRAG_HANDLER_CAPI_H_
 #pragma once
+
+#if defined(BUILDING_CEF_SHARED)
+#error This file cannot be included DLL-side
+#endif
 
 #include "include/capi/cef_base_capi.h"
 #include "include/capi/cef_browser_capi.h"
@@ -53,6 +57,8 @@ extern "C" {
 /// Implement this structure to handle events related to dragging. The functions
 /// of this structure will be called on the UI thread.
 ///
+/// NOTE: This struct is allocated client-side.
+///
 typedef struct _cef_drag_handler_t {
   ///
   /// Base structure.
@@ -60,10 +66,12 @@ typedef struct _cef_drag_handler_t {
   cef_base_ref_counted_t base;
 
   ///
-  /// Called when an external drag event enters the browser window. |dragData|
-  /// contains the drag event data and |mask| represents the type of drag
-  /// operation. Return false (0) for default drag handling behavior or true (1)
-  /// to cancel the drag event.
+  /// Called when a drag event enters the browser's web view. Drag events may
+  /// originate outside the browser or within the web view itself. |dragData|
+  /// contains the drag event data and |mask| represents the allowed drag
+  /// operations. Return false (0) for default drag handling behavior or true
+  /// (1) to cancel the drag event, including dropping within the web view. Only
+  /// used with Alloy style.
   ///
   int(CEF_CALLBACK* on_drag_enter)(struct _cef_drag_handler_t* self,
                                    struct _cef_browser_t* browser,

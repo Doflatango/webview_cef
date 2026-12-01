@@ -35,11 +35,13 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "include/cef_api_hash.h"
 #include "include/internal/cef_string.h"
 #include "include/internal/cef_string_list.h"
 #include "include/internal/cef_time.h"
 #include "include/internal/cef_types_content_settings.h"
 #include "include/internal/cef_types_geometry.h"
+#include "include/internal/cef_types_input.h"
 
 // Bring in platform-specific definitions.
 #if defined(OS_WIN)
@@ -81,6 +83,13 @@ typedef uint32_t cef_color_t;
 // Return the high int32_t value from an int64_t value.
 #define CefInt64GetHigh(int64_val) \
   static_cast<int32_t>((static_cast<int64_t>(int64_val) >> 32) & 0xFFFFFFFFL)
+
+// Check that the structure |s|, which is defined with a `size_t size` member
+// at the top, is large enough to contain the specified member |f|.
+#define CEF_MEMBER_EXISTS(s, f)                                     \
+  (reinterpret_cast<intptr_t>(&((s)->f)) -                          \
+       reinterpret_cast<intptr_t>(&((s)->size)) + sizeof((s)->f) <= \
+   (s)->size)
 
 #ifdef __cplusplus
 extern "C" {
@@ -237,9 +246,9 @@ typedef struct _cef_settings_t {
 
   ///
   /// Set to true (1) to have the browser process message loop run in a separate
-  /// thread. If false (0) then the CefDoMessageLoopWork() function must be
-  /// called from your application message loop. This option is only supported
-  /// on Windows and Linux.
+  /// thread. If false (0) then use CefRunMessageLoop() or call
+  /// CefDoMessageLoopWork() regularly from your application message loop. This
+  /// option is only supported on Windows and Linux.
   ///
   int multi_threaded_message_loop;
 
@@ -249,10 +258,12 @@ typedef struct _cef_settings_t {
   /// callback. This option is recommended for use in combination with the
   /// CefDoMessageLoopWork() function in cases where the CEF message loop must
   /// be integrated into an existing application message loop (see additional
-  /// comments and warnings on CefDoMessageLoopWork). Enabling this option is
-  /// not recommended for most users; leave this option disabled and use either
-  /// the CefRunMessageLoop() function or multi_threaded_message_loop if
-  /// possible.
+  /// comments and warnings on CefDoMessageLoopWork). Scheduling callbacks
+  /// supplement regular CefDoMessageLoopWork() calls; the application must
+  /// continue to schedule calls even when no callback is received. Enabling
+  /// this option is not recommended for most users; leave this option disabled
+  /// and use either the CefRunMessageLoop() function or
+  /// multi_threaded_message_loop if possible.
   ///
   int external_message_pump;
 
@@ -487,11 +498,37 @@ typedef struct _cef_settings_t {
   ///
   int chrome_app_icon_id;
 
-#if defined(OS_POSIX) && !defined(OS_ANDROID)
   ///
   /// Specify whether signal handlers must be disabled on POSIX systems.
   ///
   int disable_signal_handlers;
+
+#if CEF_API_ADDED(14600)
+  ///
+  /// If true use a Views (bare-bones) window instead of a Chrome UI window when
+  /// creating default popups for Chrome style native-hosted (non-Views)
+  /// browsers. This applies when CefLifeSpanHandler::OnBeforePopup has not been
+  /// implemented to provide parent window information for the new popup.
+  ///
+  int use_views_default_popup;
+#endif
+
+#if CEF_API_ADDED(15600)
+  ///
+  /// The macOS Keychain service name used by OSCrypt. If this value is empty
+  /// then the default Chromium/Chrome service name will be used. Changing this
+  /// value will create or access a different Keychain item and may make
+  /// previously encrypted data unreadable.
+  ///
+  cef_string_t keychain_service_name;
+
+  ///
+  /// The macOS Keychain account name used by OSCrypt. If this value is empty
+  /// then the default Chromium/Chrome account name will be used. Changing this
+  /// value will create or access a different Keychain item and may make
+  /// previously encrypted data unreadable.
+  ///
+  cef_string_t keychain_account_name;
 #endif
 } cef_settings_t;
 
@@ -568,8 +605,8 @@ typedef struct _cef_browser_settings_t {
   /// The maximum rate in frames per second (fps) that CefRenderHandler::OnPaint
   /// will be called for a windowless browser. The actual fps may be lower if
   /// the browser cannot generate frames at the requested rate. The minimum
-  /// value is 1 and the maximum value is 60 (default 30). This value can also
-  /// be changed dynamically via CefBrowserHost::SetWindowlessFrameRate.
+  /// value is 1 and the default value is 30. This value can also be changed
+  /// dynamically via CefBrowserHost::SetWindowlessFrameRate.
   ///
   int windowless_frame_rate;
 
@@ -666,7 +703,11 @@ typedef struct _cef_browser_settings_t {
   /// Controls whether databases can be used. Also configurable using the
   /// "disable-databases" command-line switch.
   ///
+#if CEF_API_ADDED(13800)
+  cef_state_t databases_deprecated;
+#else
   cef_state_t databases;
+#endif
 
   ///
   /// Controls whether WebGL can be used. Note that WebGL requires hardware
@@ -701,6 +742,22 @@ typedef struct _cef_browser_settings_t {
   /// supported with Chrome style.
   ///
   cef_state_t chrome_zoom_bubble;
+
+#if CEF_API_ADDED(CEF_EXPERIMENTAL)
+  ///
+  /// Controls whether CDP accessibility tree serialization collapses off-screen
+  /// nodes. When enabled, off-screen landmarks and headings are serialized as
+  /// summaries (role + name only) and other off-screen nodes are pruned.
+  /// This reduces snapshot size for AI agents using Playwright ariaSnapshot().
+  /// WARNING: This collapses the CDP accessibility tree and disables CDP
+  /// dynamic tree updates (nodesUpdated events). The DevTools Accessibility
+  /// panel will show an incomplete tree. Platform screen readers (NVDA, JAWS,
+  /// VoiceOver) are unaffected - they use a separate code path.
+  /// Can also be configured at runtime using
+  /// CefBrowserHost::SetAxViewportCollapse.
+  ///
+  cef_state_t ax_viewport_collapse;
+#endif
 } cef_browser_settings_t;
 
 ///
@@ -727,6 +784,11 @@ typedef enum {
 /// URL component parts.
 ///
 typedef struct _cef_urlparts_t {
+  ///
+  /// Size of this structure.
+  ///
+  size_t size;
+
   ///
   /// The complete URL specification.
   ///
@@ -799,12 +861,18 @@ typedef enum {
   CEF_COOKIE_SAME_SITE_NO_RESTRICTION,
   CEF_COOKIE_SAME_SITE_LAX_MODE,
   CEF_COOKIE_SAME_SITE_STRICT_MODE,
+  CEF_COOKIE_SAME_SITE_NUM_VALUES,
 } cef_cookie_same_site_t;
 
 ///
 /// Cookie information.
 ///
 typedef struct _cef_cookie_t {
+  ///
+  /// Size of this structure.
+  ///
+  size_t size;
+
   ///
   /// The cookie name.
   ///
@@ -900,6 +968,15 @@ typedef enum {
   /// On Windows, the OS terminated the process due to code integrity failure.
   ///
   TS_INTEGRITY_FAILURE,
+
+#if CEF_API_ADDED(15800)
+  ///
+  /// The process was proactively terminated by the browser to reclaim memory.
+  ///
+  TS_EVICTED_FOR_MEMORY,
+#endif
+
+  TS_NUM_VALUES,
 } cef_termination_status_t;
 
 ///
@@ -954,6 +1031,8 @@ typedef enum {
   /// CefSettings.resources_dir_path.
   ///
   PK_DIR_RESOURCES,
+
+  PK_NUM_VALUES,
 } cef_path_key_t;
 
 ///
@@ -972,9 +1051,11 @@ typedef enum {
   // No error.
   ERR_NONE = 0,
 
+#if !defined(GENERATING_CEF_API_HASH)
 #define NET_ERROR(label, value) ERR_##label = value,
 #include "include/base/internal/cef_net_error_list.h"
 #undef NET_ERROR
+#endif
 
 } cef_errorcode_t;
 
@@ -1038,6 +1119,11 @@ typedef enum {
 
   CEF_RESULT_CODE_CHROME_FIRST,
 
+#if CEF_API_ADDED(13800)
+  /// The process is of an unknown type.
+  CEF_RESULT_CODE_BAD_PROCESS_TYPE = 6,
+#endif
+
   /// A critical chrome file is missing.
   CEF_RESULT_CODE_MISSING_DATA = 7,
 
@@ -1070,7 +1156,41 @@ typedef enum {
   /// system state can't be recovered and will be unstable.
   CEF_RESULT_CODE_SYSTEM_RESOURCE_EXHAUSTED = 37,
 
+#if CEF_API_ADDED(13800)
+  /// The browser process exited because it was re-launched without elevation.
+  CEF_RESULT_CODE_NORMAL_EXIT_AUTO_DE_ELEVATED = 38,
+#endif
+
+#if CEF_API_ADDED(13900)
+  /// Upon encountering a commit failure in a process, PartitionAlloc terminated
+  /// another process deemed less important.
+  CEF_RESULT_CODE_TERMINATED_BY_OTHER_PROCESS_ON_COMMIT_FAILURE = 39,
+#endif
+
+#if CEF_API_ADDED(14700)
+  /// The isolated browser process launched but it was not possible to wait on
+  /// the exit of the process, so the browser must exit.
+  CEF_RESULT_CODE_INVALID_ISOLATED_BROWSER_PROCESS = 40,
+#endif
+
+#if CEF_API_ADDED(15600)
+  /// A relaunch was requested during shutdown of an isolated browser process.
+  CEF_RESULT_CODE_NORMAL_EXIT_RELAUNCH_REQUESTED = 41,
+
+  /// A relaunch in background mode was requested during shutdown of an
+  /// isolated browser process.
+  CEF_RESULT_CODE_NORMAL_EXIT_RELAUNCH_BACKGROUND = 42,
+
+  CEF_RESULT_CODE_CHROME_LAST = 43,
+#elif CEF_API_ADDED(14700)
+  CEF_RESULT_CODE_CHROME_LAST = 41,
+#elif CEF_API_ADDED(13900)
+  CEF_RESULT_CODE_CHROME_LAST = 40,
+#elif CEF_API_ADDED(13800)
   CEF_RESULT_CODE_CHROME_LAST = 39,
+#else
+  CEF_RESULT_CODE_CHROME_LAST = 38,
+#endif
 
   // The following values should be kept in sync with Chromium's
   // sandbox::TerminationCodes type.
@@ -1101,7 +1221,12 @@ typedef enum {
   /// Windows sandbox failed to warmup.
   CEF_RESULT_CODE_SANDBOX_FATAL_WARMUP,
 
+  // Windows sandbox broker terminated in shutdown.
+  CEF_RESULT_CODE_SANDBOX_FATAL_BROKER_SHUTDOWN_HUNG,
+
   CEF_RESULT_CODE_SANDBOX_FATAL_LAST,
+
+  CEF_RESULT_CODE_NUM_VALUES,
 } cef_resultcode_t;
 
 ///
@@ -1172,7 +1297,14 @@ typedef enum {
   ///
   CEF_WOD_NEW_PICTURE_IN_PICTURE,
 
-  CEF_WOD_MAX_VALUE = CEF_WOD_NEW_PICTURE_IN_PICTURE,
+#if CEF_API_ADDED(14800)
+  ///
+  /// Opens a link in a split view alongside the current tab.
+  ///
+  CEF_WOD_NEW_SPLIT_VIEW,
+#endif
+
+  CEF_WOD_NUM_VALUES,
 } cef_window_open_disposition_t;
 
 ///
@@ -1207,7 +1339,7 @@ typedef enum {
   CEF_TEXT_INPUT_MODE_DECIMAL,
   CEF_TEXT_INPUT_MODE_SEARCH,
 
-  CEF_TEXT_INPUT_MODE_MAX = CEF_TEXT_INPUT_MODE_SEARCH,
+  CEF_TEXT_INPUT_MODE_NUM_VALUES,
 } cef_text_input_mode_t;
 
 ///
@@ -1242,6 +1374,12 @@ typedef enum {
   PDE_TYPE_EMPTY = 0,
   PDE_TYPE_BYTES,
   PDE_TYPE_FILE,
+
+#if CEF_API_ADDED(13601)
+  PDE_TYPE_NUM_VALUES,
+#else
+  PDF_TYPE_NUM_VALUES,
+#endif
 } cef_postdataelement_type_t;
 
 ///
@@ -1349,6 +1487,8 @@ typedef enum {
   /// A sub-frame service worker navigation preload request.
   ///
   RT_NAVIGATION_PRELOAD_SUB_FRAME,
+
+  RT_NUM_VALUES,
 } cef_resource_type_t;
 
 ///
@@ -1361,20 +1501,20 @@ typedef enum {
   /// also the default value for requests like sub-resource loads that are not
   /// navigations.
   ///
-  TT_LINK = 0,
+  TT_LINK,
 
   ///
   /// Source is some other "explicit" navigation. This is the default value for
   /// navigations where the actual type is unknown. See also
   /// TT_DIRECT_LOAD_FLAG.
   ///
-  TT_EXPLICIT = 1,
+  TT_EXPLICIT,
 
   ///
   /// User got to this page through a suggestion in the UI (for example, via the
   /// destinations page). Chrome style only.
   ///
-  TT_AUTO_BOOKMARK = 2,
+  TT_AUTO_BOOKMARK,
 
   ///
   /// Source is a subframe navigation. This is any content that is automatically
@@ -1383,7 +1523,7 @@ typedef enum {
   /// The user may not even realize the content in these pages is a separate
   /// frame, so may not care about the URL.
   ///
-  TT_AUTO_SUBFRAME = 3,
+  TT_AUTO_SUBFRAME,
 
   ///
   /// Source is a subframe navigation explicitly requested by the user that will
@@ -1392,7 +1532,7 @@ typedef enum {
   /// the background because the user probably cares about the fact that this
   /// link was loaded.
   ///
-  TT_MANUAL_SUBFRAME = 4,
+  TT_MANUAL_SUBFRAME,
 
   ///
   /// User got to this page by typing in the URL bar and selecting an entry
@@ -1402,7 +1542,7 @@ typedef enum {
   /// didn't type or see the destination URL. Chrome style only.
   /// See also TT_KEYWORD.
   ///
-  TT_GENERATED = 5,
+  TT_GENERATED,
 
   ///
   /// This is a toplevel navigation. This is any content that is automatically
@@ -1411,21 +1551,21 @@ typedef enum {
   /// browsing warning, opening web-based dialog boxes are examples of
   /// AUTO_TOPLEVEL navigations. Chrome style only.
   ///
-  TT_AUTO_TOPLEVEL = 6,
+  TT_AUTO_TOPLEVEL,
 
   ///
   /// Source is a form submission by the user. NOTE: In some situations
   /// submitting a form does not result in this transition type. This can happen
   /// if the form uses a script to submit the contents.
   ///
-  TT_FORM_SUBMIT = 7,
+  TT_FORM_SUBMIT,
 
   ///
   /// Source is a "reload" of the page via the Reload function or by re-visiting
   /// the same URL. NOTE: This is distinct from the concept of whether a
   /// particular load uses "reload semantics" (i.e. bypasses cached data).
   ///
-  TT_RELOAD = 8,
+  TT_RELOAD,
 
   ///
   /// The url was generated from a replaceable keyword other than the default
@@ -1438,13 +1578,15 @@ typedef enum {
   /// TT_KEYWORD, and TemplateURLModel generates a visit for 'wikipedia.org'
   /// with a transition type of TT_KEYWORD_GENERATED. Chrome style only.
   ///
-  TT_KEYWORD = 9,
+  TT_KEYWORD,
 
   ///
   /// Corresponds to a visit generated for a keyword. See description of
   /// TT_KEYWORD for more details. Chrome style only.
   ///
-  TT_KEYWORD_GENERATED = 10,
+  TT_KEYWORD_GENERATED,
+
+  TT_NUM_VALUES,
 
   ///
   /// General mask defining the bits used for the source values.
@@ -1584,7 +1726,7 @@ typedef enum {
   ///
   /// Unknown status.
   ///
-  UR_UNKNOWN = 0,
+  UR_UNKNOWN,
 
   ///
   /// Request succeeded.
@@ -1606,6 +1748,8 @@ typedef enum {
   /// Request failed for some reason.
   ///
   UR_FAILED,
+
+  UR_NUM_VALUES,
 } cef_urlrequest_status_t;
 
 /// Structure representing a draggable region.
@@ -1705,6 +1849,8 @@ typedef enum {
   /// time without warning).
   ///
   TID_RENDERER,
+
+  TID_NUM_VALUES,
 } cef_thread_id_t;
 
 ///
@@ -1730,6 +1876,8 @@ typedef enum {
   /// Suitable for low-latency, glitch-resistant audio.
   ///
   TP_REALTIME_AUDIO,
+
+  TP_NUM_VALUES,
 } cef_thread_priority_t;
 
 ///
@@ -1751,6 +1899,8 @@ typedef enum {
   /// Supports tasks, timers and asynchronous IO events.
   ///
   ML_TYPE_IO,
+
+  ML_NUM_VALUES,
 } cef_message_loop_type_t;
 
 ///
@@ -1778,7 +1928,7 @@ typedef enum {
 /// Supported value types.
 ///
 typedef enum {
-  VTYPE_INVALID = 0,
+  VTYPE_INVALID,
   VTYPE_NULL,
   VTYPE_BOOL,
   VTYPE_INT,
@@ -1787,15 +1937,19 @@ typedef enum {
   VTYPE_BINARY,
   VTYPE_DICTIONARY,
   VTYPE_LIST,
+
+  VTYPE_NUM_VALUES,
 } cef_value_type_t;
 
 ///
 /// Supported JavaScript dialog types.
 ///
 typedef enum {
-  JSDIALOGTYPE_ALERT = 0,
+  JSDIALOGTYPE_ALERT,
   JSDIALOGTYPE_CONFIRM,
   JSDIALOGTYPE_PROMPT,
+
+  JSDIALOGTYPE_NUM_VALUES,
 } cef_jsdialog_type_t;
 
 ///
@@ -1804,6 +1958,11 @@ typedef enum {
 /// filled in by the client.
 ///
 typedef struct _cef_screen_info_t {
+  ///
+  /// Size of this structure.
+  ///
+  size_t size;
+
   ///
   /// Device scale factor. Specifies the ratio between physical and logical
   /// pixels.
@@ -1862,6 +2021,11 @@ typedef struct _cef_screen_info_t {
 ///
 typedef struct _cef_linux_window_properties_t {
   ///
+  /// Size of this structure.
+  ///
+  size_t size;
+
+  ///
   /// Main window's Wayland's app_id
   ///
   cef_string_t wayland_app_id;
@@ -1900,8 +2064,9 @@ typedef enum {
   MENU_ID_CUT = 112,
   MENU_ID_COPY = 113,
   MENU_ID_PASTE = 114,
-  MENU_ID_DELETE = 115,
-  MENU_ID_SELECT_ALL = 116,
+  MENU_ID_PASTE_MATCH_STYLE = 115,
+  MENU_ID_DELETE = 116,
+  MENU_ID_SELECT_ALL = 117,
 
   // Miscellaneous.
   MENU_ID_FIND = 130,
@@ -1930,16 +2095,10 @@ typedef enum {
 } cef_menu_id_t;
 
 ///
-/// Mouse button types.
-///
-typedef enum {
-  MBT_LEFT = 0,
-  MBT_MIDDLE,
-  MBT_RIGHT,
-} cef_mouse_button_type_t;
-
-///
 /// Structure representing mouse event information.
+/// Used by drag-and-drop and legacy input APIs. For input injection, use
+/// cef_mouse_input_event_t for mouse input or cef_wheel_input_event_t for wheel
+/// input instead.
 ///
 typedef struct _cef_mouse_event_t {
   ///
@@ -1960,7 +2119,7 @@ typedef struct _cef_mouse_event_t {
 } cef_mouse_event_t;
 
 ///
-/// Touch points states types.
+/// States of a touch contact.
 ///
 typedef enum {
   CEF_TET_RELEASED = 0,
@@ -1970,74 +2129,77 @@ typedef enum {
 } cef_touch_event_type_t;
 
 ///
-/// The device type that caused the event.
-///
-typedef enum {
-  CEF_POINTER_TYPE_TOUCH = 0,
-  CEF_POINTER_TYPE_MOUSE,
-  CEF_POINTER_TYPE_PEN,
-  CEF_POINTER_TYPE_ERASER,
-  CEF_POINTER_TYPE_UNKNOWN
-} cef_pointer_type_t;
-
-///
-/// Structure representing touch event information.
+/// Portable event for one contact in a touch sequence. Positions and contact
+/// radii are in DIPs. Initialize unused fields to zero. Use with
+/// CefBrowserHost::SendTouchEvent for raw touch delivery and Chromium gesture
+/// recognition.
 ///
 typedef struct _cef_touch_event_t {
   ///
-  /// Id of a touch point. Must be unique per touch, can be any number except
-  /// -1. Note that a maximum of 16 concurrent touches will be tracked; touches
-  /// beyond that will be ignored.
+  /// Identifier of this contact. Must remain unchanged from PRESSED through
+  /// RELEASED or CANCELLED and be unique among active contacts in this browser.
+  /// Any value except -1 is allowed. May be reused after the contact ends.
+  /// Chromium may map this to a different DOM touch identifier. At most 16
+  /// concurrent contacts are tracked; additional contacts are ignored.
   ///
   int id;
 
   ///
-  /// X coordinate relative to the left side of the view.
+  /// Horizontal position in DIPs relative to the left edge of the browser view.
+  /// Preserve fractional values when converting native coordinates.
   ///
   float x;
 
   ///
-  /// Y coordinate relative to the top side of the view.
+  /// Vertical position in DIPs relative to the top edge of the browser view.
   ///
   float y;
 
   ///
-  /// X radius in pixels. Set to 0 if not applicable.
+  /// Horizontal radius of the contact ellipse in DIPs, before applying
+  /// |rotation_angle|. Must be non-negative. Set both radii to zero when
+  /// contact geometry is unavailable; Chromium then uses a default contact
+  /// size.
   ///
   float radius_x;
 
   ///
-  /// Y radius in pixels. Set to 0 if not applicable.
+  /// Vertical radius of the contact ellipse in DIPs, before applying
+  /// |rotation_angle|. Same constraints and default behavior as |radius_x|.
   ///
   float radius_y;
 
   ///
-  /// Rotation angle in radians. Set to 0 if not applicable.
+  /// Clockwise rotation of the contact ellipse in degrees, in the range
+  /// [0, 180). Set to zero if rotation is unavailable. Chromium may swap the
+  /// radii and normalize the angle when producing DOM touch events.
   ///
   float rotation_angle;
 
   ///
-  /// The normalized pressure of the pointer input in the range of [0,1].
-  /// Set to 0 if not applicable.
+  /// Normalized contact pressure in the range [0, 1]. Zero represents no
+  /// pressure and should also be used when pressure is unavailable.
   ///
   float pressure;
 
   ///
-  /// The state of the touch point. Touches begin with one CEF_TET_PRESSED event
-  /// followed by zero or more CEF_TET_MOVED events and finally one
-  /// CEF_TET_RELEASED or CEF_TET_CANCELLED event. Events not respecting this
-  /// order will be ignored.
+  /// State of this contact. Send one CEF_TET_PRESSED event, followed by zero or
+  /// more CEF_TET_MOVED events, then one CEF_TET_RELEASED or CEF_TET_CANCELLED
+  /// event. Duplicate presses and updates for inactive IDs are ignored. Moves
+  /// with unchanged positions are ignored even if other contact data changes.
   ///
   cef_touch_event_type_t type;
 
   ///
-  /// Bit flags describing any pressed modifier keys. See
-  /// cef_event_flags_t for values.
+  /// Combination of cef_event_flags_t values describing keyboard modifiers
+  /// when this event occurred.
   ///
   uint32_t modifiers;
 
   ///
-  /// The device type that caused the event.
+  /// Contact tool type. Use CEF_POINTER_TYPE_TOUCH for a finger,
+  /// CEF_POINTER_TYPE_PEN or CEF_POINTER_TYPE_ERASER for a stylus, and
+  /// CEF_POINTER_TYPE_UNKNOWN when unavailable. Zero selects a finger.
   ///
   cef_pointer_type_t pointer_type;
 
@@ -2050,28 +2212,6 @@ typedef enum {
   PET_VIEW = 0,
   PET_POPUP,
 } cef_paint_element_type_t;
-
-///
-/// Supported event bit flags.
-///
-typedef enum {
-  EVENTFLAG_NONE = 0,
-  EVENTFLAG_CAPS_LOCK_ON = 1 << 0,
-  EVENTFLAG_SHIFT_DOWN = 1 << 1,
-  EVENTFLAG_CONTROL_DOWN = 1 << 2,
-  EVENTFLAG_ALT_DOWN = 1 << 3,
-  EVENTFLAG_LEFT_MOUSE_BUTTON = 1 << 4,
-  EVENTFLAG_MIDDLE_MOUSE_BUTTON = 1 << 5,
-  EVENTFLAG_RIGHT_MOUSE_BUTTON = 1 << 6,
-  /// Mac OS-X command key.
-  EVENTFLAG_COMMAND_DOWN = 1 << 7,
-  EVENTFLAG_NUM_LOCK_ON = 1 << 8,
-  EVENTFLAG_IS_KEY_PAD = 1 << 9,
-  EVENTFLAG_IS_LEFT = 1 << 10,
-  EVENTFLAG_IS_RIGHT = 1 << 11,
-  EVENTFLAG_ALTGR_DOWN = 1 << 12,
-  EVENTFLAG_IS_REPEAT = 1 << 13,
-} cef_event_flags_t;
 
 ///
 /// Supported menu item types.
@@ -2152,6 +2292,8 @@ typedef enum {
   /// A plugin node is selected.
   ///
   CM_MEDIATYPE_PLUGIN,
+
+  CM_MEDIATYPE_NUM_VALUES,
 } cef_context_menu_media_type_t;
 
 ///
@@ -2206,38 +2348,17 @@ typedef enum {
 } cef_quick_menu_edit_state_flags_t;
 
 ///
-/// Key event types.
-///
-typedef enum {
-  ///
-  /// Notification that a key transitioned from "up" to "down".
-  ///
-  KEYEVENT_RAWKEYDOWN = 0,
-
-  ///
-  /// Notification that a key was pressed. This does not necessarily correspond
-  /// to a character depending on the key and language. Use KEYEVENT_CHAR for
-  /// character input.
-  ///
-  KEYEVENT_KEYDOWN,
-
-  ///
-  /// Notification that a key was released.
-  ///
-  KEYEVENT_KEYUP,
-
-  ///
-  /// Notification that a character was typed. Use this for text input. Key
-  /// down events may generate 0, 1, or more than one character event depending
-  /// on the key, locale, and operating system.
-  ///
-  KEYEVENT_CHAR
-} cef_key_event_type_t;
-
-///
 /// Structure representing keyboard event information.
+/// DEPRECATED: Use cef_keyboard_input_event_t with the unified browser and
+/// Views keyboard callbacks instead. This structure remains supported by legacy
+/// keyboard callbacks.
 ///
 typedef struct _cef_key_event_t {
+  ///
+  /// Size of this structure.
+  ///
+  size_t size;
+
   ///
   /// The type of keyboard event.
   ///
@@ -2294,23 +2415,26 @@ typedef enum {
   ///
   /// The source is explicit navigation via the API (LoadURL(), etc).
   ///
-  FOCUS_SOURCE_NAVIGATION = 0,
+  FOCUS_SOURCE_NAVIGATION,
   ///
   /// The source is a system-generated focus event.
   ///
   FOCUS_SOURCE_SYSTEM,
+
+  FOCUS_SOURCE_NUM_VALUES,
 } cef_focus_source_t;
 
 ///
 /// Navigation types.
 ///
 typedef enum {
-  NAVIGATION_LINK_CLICKED = 0,
+  NAVIGATION_LINK_CLICKED,
   NAVIGATION_FORM_SUBMITTED,
   NAVIGATION_BACK_FORWARD,
   NAVIGATION_RELOAD,
   NAVIGATION_FORM_RESUBMITTED,
   NAVIGATION_OTHER,
+  NAVIGATION_NUM_VALUES,
 } cef_navigation_type_t;
 
 ///
@@ -2320,18 +2444,19 @@ typedef enum {
 /// decoder is available then that decoder will be used automatically.
 ///
 typedef enum {
-  XML_ENCODING_NONE = 0,
+  XML_ENCODING_NONE,
   XML_ENCODING_UTF8,
   XML_ENCODING_UTF16LE,
   XML_ENCODING_UTF16BE,
   XML_ENCODING_ASCII,
+  XML_ENCODING_NUM_VALUES,
 } cef_xml_encoding_type_t;
 
 ///
 /// XML node types.
 ///
 typedef enum {
-  XML_NODE_UNSUPPORTED = 0,
+  XML_NODE_UNSUPPORTED,
   XML_NODE_PROCESSING_INSTRUCTION,
   XML_NODE_DOCUMENT_TYPE,
   XML_NODE_ELEMENT_START,
@@ -2342,12 +2467,18 @@ typedef enum {
   XML_NODE_ENTITY_REFERENCE,
   XML_NODE_WHITESPACE,
   XML_NODE_COMMENT,
+  XML_NODE_NUM_VALUES,
 } cef_xml_node_type_t;
 
 ///
 /// Popup window features.
 ///
 typedef struct _cef_popup_features_t {
+  ///
+  /// Size of this structure.
+  ///
+  size_t size;
+
   int x;
   int xSet;
   int y;
@@ -2357,7 +2488,9 @@ typedef struct _cef_popup_features_t {
   int height;
   int heightSet;
 
+  ///
   /// True (1) if browser interface elements should be hidden.
+  ///
   int isPopup;
 } cef_popup_features_t;
 
@@ -2365,10 +2498,11 @@ typedef struct _cef_popup_features_t {
 /// DOM document types.
 ///
 typedef enum {
-  DOM_DOCUMENT_TYPE_UNKNOWN = 0,
+  DOM_DOCUMENT_TYPE_UNKNOWN,
   DOM_DOCUMENT_TYPE_HTML,
   DOM_DOCUMENT_TYPE_XHTML,
   DOM_DOCUMENT_TYPE_PLUGIN,
+  DOM_DOCUMENT_TYPE_NUM_VALUES,
 } cef_dom_document_type_t;
 
 ///
@@ -2398,17 +2532,18 @@ typedef enum {
 /// DOM event processing phases.
 ///
 typedef enum {
-  DOM_EVENT_PHASE_UNKNOWN = 0,
+  DOM_EVENT_PHASE_UNKNOWN,
   DOM_EVENT_PHASE_CAPTURING,
   DOM_EVENT_PHASE_AT_TARGET,
   DOM_EVENT_PHASE_BUBBLING,
+  DOM_EVENT_PHASE_NUM_VALUES,
 } cef_dom_event_phase_t;
 
 ///
 /// DOM node types.
 ///
 typedef enum {
-  DOM_NODE_TYPE_UNSUPPORTED = 0,
+  DOM_NODE_TYPE_UNSUPPORTED,
   DOM_NODE_TYPE_ELEMENT,
   DOM_NODE_TYPE_ATTRIBUTE,
   DOM_NODE_TYPE_TEXT,
@@ -2418,6 +2553,7 @@ typedef enum {
   DOM_NODE_TYPE_DOCUMENT,
   DOM_NODE_TYPE_DOCUMENT_TYPE,
   DOM_NODE_TYPE_DOCUMENT_FRAGMENT,
+  DOM_NODE_TYPE_NUM_VALUES,
 } cef_dom_node_type_t;
 
 ///
@@ -2425,11 +2561,10 @@ typedef enum {
 /// blink::mojom::FormControlType type.
 ///
 typedef enum {
-  DOM_FORM_CONTROL_TYPE_UNSUPPORTED = 0,
+  DOM_FORM_CONTROL_TYPE_UNSUPPORTED,
   DOM_FORM_CONTROL_TYPE_BUTTON_BUTTON,
   DOM_FORM_CONTROL_TYPE_BUTTON_SUBMIT,
   DOM_FORM_CONTROL_TYPE_BUTTON_RESET,
-  DOM_FORM_CONTROL_TYPE_BUTTON_SELECT_LIST,
   DOM_FORM_CONTROL_TYPE_BUTTON_POPOVER,
   DOM_FORM_CONTROL_TYPE_FIELDSET,
   DOM_FORM_CONTROL_TYPE_INPUT_BUTTON,
@@ -2457,8 +2592,8 @@ typedef enum {
   DOM_FORM_CONTROL_TYPE_OUTPUT,
   DOM_FORM_CONTROL_TYPE_SELECT_ONE,
   DOM_FORM_CONTROL_TYPE_SELECT_MULTIPLE,
-  DOM_FORM_CONTROL_TYPE_SELECT_LIST,
   DOM_FORM_CONTROL_TYPE_TEXT_AREA,
+  DOM_FORM_CONTROL_TYPE_NUM_VALUES,
 } cef_dom_form_control_type_t;
 
 ///
@@ -2468,7 +2603,7 @@ typedef enum {
   ///
   /// Requires that the file exists before allowing the user to pick it.
   ///
-  FILE_DIALOG_OPEN = 0,
+  FILE_DIALOG_OPEN,
 
   ///
   /// Like Open, but allows picking multiple files to open.
@@ -2485,6 +2620,8 @@ typedef enum {
   /// already exists.
   ///
   FILE_DIALOG_SAVE,
+
+  FILE_DIALOG_NUM_VALUES,
 } cef_file_dialog_mode_t;
 
 ///
@@ -2512,6 +2649,7 @@ typedef enum {
   COLOR_MODEL_PROCESSCOLORMODEL_CMYK,       // Used in canon printer ppds.
   COLOR_MODEL_PROCESSCOLORMODEL_GREYSCALE,  // Used in canon printer ppds.
   COLOR_MODEL_PROCESSCOLORMODEL_RGB,        // Used in canon printer ppds
+  COLOR_MODEL_NUM_VALUES,
 } cef_color_model_t;
 
 ///
@@ -2522,13 +2660,14 @@ typedef enum {
   DUPLEX_MODE_SIMPLEX,
   DUPLEX_MODE_LONG_EDGE,
   DUPLEX_MODE_SHORT_EDGE,
+  DUPLEX_MODE_NUM_VALUES,
 } cef_duplex_mode_t;
 
 ///
 /// Cursor type values.
 ///
 typedef enum {
-  CT_POINTER = 0,
+  CT_POINTER,
   CT_CROSS,
   CT_HAND,
   CT_IBEAM,
@@ -2578,6 +2717,7 @@ typedef enum {
   CT_DND_MOVE,
   CT_DND_COPY,
   CT_DND_LINK,
+  CT_NUM_VALUES,
 } cef_cursor_type_t;
 
 ///
@@ -2719,6 +2859,11 @@ typedef enum {
 ///
 typedef struct _cef_pdf_print_settings_t {
   ///
+  /// Size of this structure.
+  ///
+  size_t size;
+
+  ///
   /// Set to true (1) for landscape mode or false (0) for portrait mode.
   ///
   int landscape;
@@ -2820,7 +2965,7 @@ typedef struct _cef_pdf_print_settings_t {
 /// can be used for any scale factors (such as wallpapers).
 ///
 typedef enum {
-  SCALE_FACTOR_NONE = 0,
+  SCALE_FACTOR_NONE,
   SCALE_FACTOR_100P,
   SCALE_FACTOR_125P,
   SCALE_FACTOR_133P,
@@ -2830,6 +2975,7 @@ typedef enum {
   SCALE_FACTOR_200P,
   SCALE_FACTOR_250P,
   SCALE_FACTOR_300P,
+  SCALE_FACTOR_NUM_VALUES,
 } cef_scale_factor_t;
 
 ///
@@ -2890,7 +3036,7 @@ typedef enum {
   REFERRER_POLICY_NO_REFERRER,
 
   /// Always the last value in this enumeration.
-  REFERRER_POLICY_LAST_VALUE = REFERRER_POLICY_NO_REFERRER,
+  REFERRER_POLICY_NUM_VALUES,
 } cef_referrer_policy_t;
 
 ///
@@ -2944,6 +3090,7 @@ typedef enum {
   CEF_TEXT_STYLE_STRIKE,
   CEF_TEXT_STYLE_DIAGONAL_STRIKE,
   CEF_TEXT_STYLE_UNDERLINE,
+  CEF_TEXT_STYLE_NUM_VALUES,
 } cef_text_style_t;
 
 ///
@@ -2962,12 +3109,19 @@ typedef enum {
 
   /// Child views will be stretched to fit.
   CEF_AXIS_ALIGNMENT_STRETCH,
+
+  CEF_AXIS_ALIGNMENT_NUM_VALUES,
 } cef_axis_alignment_t;
 
 ///
 /// Settings used when initializing a CefBoxLayout.
 ///
 typedef struct _cef_box_layout_settings_t {
+  ///
+  /// Size of this structure.
+  ///
+  size_t size;
+
   ///
   /// If true (1) the layout will be horizontal, otherwise the layout will be
   /// vertical.
@@ -3030,6 +3184,7 @@ typedef enum {
   CEF_BUTTON_STATE_HOVERED,
   CEF_BUTTON_STATE_PRESSED,
   CEF_BUTTON_STATE_DISABLED,
+  CEF_BUTTON_STATE_NUM_VALUES,
 } cef_button_state_t;
 
 ///
@@ -3060,6 +3215,7 @@ typedef enum {
   CEF_MENU_ANCHOR_TOPLEFT,
   CEF_MENU_ANCHOR_TOPRIGHT,
   CEF_MENU_ANCHOR_BOTTOMCENTER,
+  CEF_MENU_ANCHOR_NUM_VALUES,
 } cef_menu_anchor_position_t;
 
 ///
@@ -3072,20 +3228,22 @@ typedef enum {
   CEF_MENU_COLOR_TEXT_ACCELERATOR_HOVERED,
   CEF_MENU_COLOR_BACKGROUND,
   CEF_MENU_COLOR_BACKGROUND_HOVERED,
-  CEF_MENU_COLOR_COUNT,
+  CEF_MENU_COLOR_NUM_VALUES,
 } cef_menu_color_type_t;
 
 /// Supported SSL version values. See net/ssl/ssl_connection_status_flags.h
 /// for more information.
 typedef enum {
-  SSL_CONNECTION_VERSION_UNKNOWN = 0,  // Unknown SSL version.
-  SSL_CONNECTION_VERSION_SSL2 = 1,
-  SSL_CONNECTION_VERSION_SSL3 = 2,
-  SSL_CONNECTION_VERSION_TLS1 = 3,
-  SSL_CONNECTION_VERSION_TLS1_1 = 4,
-  SSL_CONNECTION_VERSION_TLS1_2 = 5,
-  SSL_CONNECTION_VERSION_TLS1_3 = 6,
-  SSL_CONNECTION_VERSION_QUIC = 7,
+  /// Unknown SSL version.
+  SSL_CONNECTION_VERSION_UNKNOWN,
+  SSL_CONNECTION_VERSION_SSL2,
+  SSL_CONNECTION_VERSION_SSL3,
+  SSL_CONNECTION_VERSION_TLS1,
+  SSL_CONNECTION_VERSION_TLS1_1,
+  SSL_CONNECTION_VERSION_TLS1_2,
+  SSL_CONNECTION_VERSION_TLS1_3,
+  SSL_CONNECTION_VERSION_QUIC,
+  SSL_CONNECTION_VERSION_NUM_VALUES,
 } cef_ssl_version_t;
 
 /// Supported SSL content status flags. See content/public/common/ssl_status.h
@@ -3197,21 +3355,27 @@ typedef enum {
   CEF_CUS_DOT,
   CEF_CUS_DASH,
   CEF_CUS_NONE,
+  CEF_CUS_NUM_VALUES,
 } cef_composition_underline_style_t;
 
 ///
-/// Structure representing IME composition underline information. This is a thin
-/// wrapper around Blink's WebCompositionUnderline class and should be kept in
-/// sync with that.
+/// Structure representing IME composition underline information.
 ///
 typedef struct _cef_composition_underline_t {
   ///
-  /// Underline character range.
+  /// Size of this structure.
+  ///
+  size_t size;
+
+  ///
+  /// Range in UTF-16 code units relative to the beginning of the composition
+  /// text.
   ///
   cef_range_t range;
 
   ///
-  /// Text color.
+  /// Underline color. Also used as the text color when composition text
+  /// coloring is enabled.
   ///
   cef_color_t color;
 
@@ -3237,122 +3401,131 @@ typedef struct _cef_composition_underline_t {
 /// See media\base\channel_layout.h
 ///
 typedef enum {
-  CEF_CHANNEL_LAYOUT_NONE = 0,
-  CEF_CHANNEL_LAYOUT_UNSUPPORTED = 1,
+  CEF_CHANNEL_LAYOUT_NONE,
+  CEF_CHANNEL_LAYOUT_UNSUPPORTED,
 
   /// Front C
-  CEF_CHANNEL_LAYOUT_MONO = 2,
+  CEF_CHANNEL_LAYOUT_MONO,
 
   /// Front L, Front R
-  CEF_CHANNEL_LAYOUT_STEREO = 3,
+  CEF_CHANNEL_LAYOUT_STEREO,
 
   /// Front L, Front R, Back C
-  CEF_CHANNEL_LAYOUT_2_1 = 4,
+  CEF_CHANNEL_LAYOUT_2_1,
 
   /// Front L, Front R, Front C
-  CEF_CHANNEL_LAYOUT_SURROUND = 5,
+  CEF_CHANNEL_LAYOUT_SURROUND,
 
   /// Front L, Front R, Front C, Back C
-  CEF_CHANNEL_LAYOUT_4_0 = 6,
+  CEF_CHANNEL_LAYOUT_4_0,
 
   /// Front L, Front R, Side L, Side R
-  CEF_CHANNEL_LAYOUT_2_2 = 7,
+  CEF_CHANNEL_LAYOUT_2_2,
 
   /// Front L, Front R, Back L, Back R
-  CEF_CHANNEL_LAYOUT_QUAD = 8,
+  CEF_CHANNEL_LAYOUT_QUAD,
 
   /// Front L, Front R, Front C, Side L, Side R
-  CEF_CHANNEL_LAYOUT_5_0 = 9,
+  CEF_CHANNEL_LAYOUT_5_0,
 
   /// Front L, Front R, Front C, LFE, Side L, Side R
-  CEF_CHANNEL_LAYOUT_5_1 = 10,
+  CEF_CHANNEL_LAYOUT_5_1,
 
   /// Front L, Front R, Front C, Back L, Back R
-  CEF_CHANNEL_LAYOUT_5_0_BACK = 11,
+  CEF_CHANNEL_LAYOUT_5_0_BACK,
 
   /// Front L, Front R, Front C, LFE, Back L, Back R
-  CEF_CHANNEL_LAYOUT_5_1_BACK = 12,
+  CEF_CHANNEL_LAYOUT_5_1_BACK,
 
   /// Front L, Front R, Front C, Back L, Back R, Side L, Side R
-  CEF_CHANNEL_LAYOUT_7_0 = 13,
+  CEF_CHANNEL_LAYOUT_7_0,
 
   /// Front L, Front R, Front C, LFE, Back L, Back R, Side L, Side R
-  CEF_CHANNEL_LAYOUT_7_1 = 14,
+  CEF_CHANNEL_LAYOUT_7_1,
 
   /// Front L, Front R, Front C, LFE, Front LofC, Front RofC, Side L, Side R
-  CEF_CHANNEL_LAYOUT_7_1_WIDE = 15,
+  CEF_CHANNEL_LAYOUT_7_1_WIDE,
 
   /// Front L, Front R
-  CEF_CHANNEL_LAYOUT_STEREO_DOWNMIX = 16,
+  CEF_CHANNEL_LAYOUT_STEREO_DOWNMIX,
 
   /// Front L, Front R, LFE
-  CEF_CHANNEL_LAYOUT_2POINT1 = 17,
+  CEF_CHANNEL_LAYOUT_2POINT1,
 
   /// Front L, Front R, Front C, LFE
-  CEF_CHANNEL_LAYOUT_3_1 = 18,
+  CEF_CHANNEL_LAYOUT_3_1,
 
   /// Front L, Front R, Front C, LFE, Back C
-  CEF_CHANNEL_LAYOUT_4_1 = 19,
+  CEF_CHANNEL_LAYOUT_4_1,
 
   /// Front L, Front R, Front C, Back C, Side L, Side R
-  CEF_CHANNEL_LAYOUT_6_0 = 20,
+  CEF_CHANNEL_LAYOUT_6_0,
 
   /// Front L, Front R, Front LofC, Front RofC, Side L, Side R
-  CEF_CHANNEL_LAYOUT_6_0_FRONT = 21,
+  CEF_CHANNEL_LAYOUT_6_0_FRONT,
 
   /// Front L, Front R, Front C, Back L, Back R, Back C
-  CEF_CHANNEL_LAYOUT_HEXAGONAL = 22,
+  CEF_CHANNEL_LAYOUT_HEXAGONAL,
 
   /// Front L, Front R, Front C, LFE, Back C, Side L, Side R
-  CEF_CHANNEL_LAYOUT_6_1 = 23,
+  CEF_CHANNEL_LAYOUT_6_1,
 
   /// Front L, Front R, Front C, LFE, Back L, Back R, Back C
-  CEF_CHANNEL_LAYOUT_6_1_BACK = 24,
+  CEF_CHANNEL_LAYOUT_6_1_BACK,
 
   /// Front L, Front R, LFE, Front LofC, Front RofC, Side L, Side R
-  CEF_CHANNEL_LAYOUT_6_1_FRONT = 25,
+  CEF_CHANNEL_LAYOUT_6_1_FRONT,
 
   /// Front L, Front R, Front C, Front LofC, Front RofC, Side L, Side R
-  CEF_CHANNEL_LAYOUT_7_0_FRONT = 26,
+  CEF_CHANNEL_LAYOUT_7_0_FRONT,
 
   /// Front L, Front R, Front C, LFE, Back L, Back R, Front LofC, Front RofC
-  CEF_CHANNEL_LAYOUT_7_1_WIDE_BACK = 27,
+  CEF_CHANNEL_LAYOUT_7_1_WIDE_BACK,
 
   /// Front L, Front R, Front C, Back L, Back R, Back C, Side L, Side R
-  CEF_CHANNEL_LAYOUT_OCTAGONAL = 28,
+  CEF_CHANNEL_LAYOUT_OCTAGONAL,
 
   /// Channels are not explicitly mapped to speakers.
-  CEF_CHANNEL_LAYOUT_DISCRETE = 29,
+  CEF_CHANNEL_LAYOUT_DISCRETE,
 
   /// Deprecated, but keeping the enum value for UMA consistency.
   /// Front L, Front R, Front C. Front C contains the keyboard mic audio. This
   /// layout is only intended for input for WebRTC. The Front C channel
   /// is stripped away in the WebRTC audio input pipeline and never seen outside
   /// of that.
-  CEF_CHANNEL_LAYOUT_STEREO_AND_KEYBOARD_MIC = 30,
+  CEF_CHANNEL_LAYOUT_STEREO_AND_KEYBOARD_MIC,
 
   /// Front L, Front R, LFE, Side L, Side R
-  CEF_CHANNEL_LAYOUT_4_1_QUAD_SIDE = 31,
+  CEF_CHANNEL_LAYOUT_4_1_QUAD_SIDE,
 
   /// Actual channel layout is specified in the bitstream and the actual channel
   /// count is unknown at Chromium media pipeline level (useful for audio
   /// pass-through mode).
-  CEF_CHANNEL_LAYOUT_BITSTREAM = 32,
+  CEF_CHANNEL_LAYOUT_BITSTREAM,
 
   /// Front L, Front R, Front C, LFE, Side L, Side R,
   /// Front Height L, Front Height R, Rear Height L, Rear Height R
   /// Will be represented as six channels (5.1) due to eight channel limit
   /// kMaxConcurrentChannels
-  CEF_CHANNEL_LAYOUT_5_1_4_DOWNMIX = 33,
+  CEF_CHANNEL_LAYOUT_5_1_4_DOWNMIX,
 
   /// Front C, LFE
-  CEF_CHANNEL_LAYOUT_1_1 = 34,
+  CEF_CHANNEL_LAYOUT_1_1,
 
   /// Front L, Front R, LFE, Back C
-  CEF_CHANNEL_LAYOUT_3_1_BACK = 35,
+  CEF_CHANNEL_LAYOUT_3_1_BACK,
 
-  /// Max value, must always equal the largest entry ever logged.
-  CEF_CHANNEL_LAYOUT_MAX = CEF_CHANNEL_LAYOUT_3_1_BACK
+#if CEF_API_ADDED(14800)
+  /// Front L, Front R, Front C, LFE, Side L, Side R,
+  /// Top Front L, Top Front R, Top Back L, Top Back R
+  CEF_CHANNEL_LAYOUT_5_1_4,
+
+  /// Front L, Front R, Front C, LFE, Back L, Back R, Side L, Side R,
+  /// Top Front L, Top Front R, Top Back L, Top Back R
+  CEF_CHANNEL_LAYOUT_7_1_4,
+#endif
+
+  CEF_CHANNEL_NUM_VALUES,
 } cef_channel_layout_t;
 
 ///
@@ -3360,6 +3533,11 @@ typedef enum {
 /// handler.
 ///
 typedef struct _cef_audio_parameters_t {
+  ///
+  /// Size of this structure.
+  ///
+  size_t size;
+
   ///
   /// Layout of the audio channels
   ///
@@ -3381,27 +3559,35 @@ typedef struct _cef_audio_parameters_t {
 /// Chromium's media_router::mojom::RouteRequestResultCode type.
 ///
 typedef enum {
-  CEF_MRCR_UNKNOWN_ERROR = 0,
-  CEF_MRCR_OK = 1,
-  CEF_MRCR_TIMED_OUT = 2,
-  CEF_MRCR_ROUTE_NOT_FOUND = 3,
-  CEF_MRCR_SINK_NOT_FOUND = 4,
-  CEF_MRCR_INVALID_ORIGIN = 5,
-  CEF_MRCR_NO_SUPPORTED_PROVIDER = 7,
-  CEF_MRCR_CANCELLED = 8,
-  CEF_MRCR_ROUTE_ALREADY_EXISTS = 9,
-  CEF_MRCR_ROUTE_ALREADY_TERMINATED = 11,
+  CEF_MRCR_UNKNOWN_ERROR,
+  CEF_MRCR_OK,
+  CEF_MRCR_TIMED_OUT,
+  CEF_MRCR_ROUTE_NOT_FOUND,
+  CEF_MRCR_SINK_NOT_FOUND,
+  CEF_MRCR_INVALID_ORIGIN,
+  CEF_MRCR_OFF_THE_RECORD_MISMATCH_DEPRECATED,
+  CEF_MRCR_NO_SUPPORTED_PROVIDER,
+  CEF_MRCR_CANCELLED,
+  CEF_MRCR_ROUTE_ALREADY_EXISTS,
+  CEF_MRCR_DESKTOP_PICKER_FAILED,
+  CEF_MRCR_ROUTE_ALREADY_TERMINATED,
+  CEF_MRCR_REDUNDANT_REQUEST,
+  CEF_MRCR_USER_NOT_ALLOWED,
+  CEF_MRCR_NOTIFICATION_DISABLED,
+  CEF_MRCR_NUM_VALUES,
 } cef_media_route_create_result_t;
 
 ///
-/// Connection state for a MediaRoute object.
+/// Connection state for a MediaRoute object. Should be kept in sync with
+/// Chromium's blink::mojom::PresentationConnectionState type.
 ///
 typedef enum {
-  CEF_MRCS_UNKNOWN,
+  CEF_MRCS_UNKNOWN = -1,
   CEF_MRCS_CONNECTING,
   CEF_MRCS_CONNECTED,
   CEF_MRCS_CLOSED,
   CEF_MRCS_TERMINATED,
+  CEF_MRCS_NUM_VALUES,
 } cef_media_route_connection_state_t;
 
 ///
@@ -3417,38 +3603,48 @@ typedef enum {
   CEF_MSIT_EDUCATION,
   CEF_MSIT_WIRED_DISPLAY,
   CEF_MSIT_GENERIC,
-
-  CEF_MSIT_TOTAL_COUNT,  // The total number of values.
+  CEF_MSIT_NUM_VALUES,
 } cef_media_sink_icon_type_t;
 
 ///
 /// Device information for a MediaSink object.
 ///
 typedef struct _cef_media_sink_device_info_t {
+  ///
+  /// Size of this structure.
+  ///
+  size_t size;
+
   cef_string_t ip_address;
   int port;
   cef_string_t model_name;
 } cef_media_sink_device_info_t;
 
 ///
-/// Represents commands available to TextField.
+/// Represents commands available to TextField. Should be kept in sync with
+/// Chromium's views::TextField::MenuCommands type.
 ///
 typedef enum {
-  CEF_TFC_CUT = 1,
+  CEF_TFC_UNKNOWN,
+  CEF_TFC_CUT,
   CEF_TFC_COPY,
   CEF_TFC_PASTE,
+  CEF_TFC_SELECT_ALL,
+  CEF_TFC_SELECT_WORD,
   CEF_TFC_UNDO,
   CEF_TFC_DELETE,
-  CEF_TFC_SELECT_ALL,
+  CEF_TFC_NUM_VALUES,
 } cef_text_field_commands_t;
 
 ///
 /// Chrome toolbar types.
 ///
 typedef enum {
-  CEF_CTT_NONE = 1,
+  CEF_CTT_UNKNOWN,
+  CEF_CTT_NONE,
   CEF_CTT_NORMAL,
   CEF_CTT_LOCATION,
+  CEF_CTT_NUM_VALUES,
 } cef_chrome_toolbar_type_t;
 
 ///
@@ -3456,7 +3652,7 @@ typedef enum {
 /// PageActionIconType type.
 ///
 typedef enum {
-  CEF_CPAIT_BOOKMARK_STAR = 0,
+  CEF_CPAIT_BOOKMARK_STAR,
   CEF_CPAIT_CLICK_TO_CALL,
   CEF_CPAIT_COOKIE_CONTROLS,
   CEF_CPAIT_FILE_SYSTEM_ACCESS,
@@ -3474,20 +3670,64 @@ typedef enum {
   CEF_CPAIT_SAVE_CARD,
   CEF_CPAIT_SEND_TAB_TO_SELF_DEPRECATED,
   CEF_CPAIT_SHARING_HUB,
-  CEF_CPAIT_SIDE_SEARCH,
+  CEF_CPAIT_SIDE_SEARCH_DEPRECATED,
   CEF_CPAIT_SMS_REMOTE_FETCHER,
   CEF_CPAIT_TRANSLATE,
   CEF_CPAIT_VIRTUAL_CARD_ENROLL,
-  CEF_CPAIT_VIRTUAL_CARD_MANUAL_FALLBACK,
+  CEF_CPAIT_VIRTUAL_CARD_INFORMATION,
   CEF_CPAIT_ZOOM,
   CEF_CPAIT_SAVE_IBAN,
   CEF_CPAIT_MANDATORY_REAUTH,
   CEF_CPAIT_PRICE_INSIGHTS,
-  CEF_CPAIT_PRICE_READ_ANYTHING,
+  CEF_CPAIT_READ_ANYTHING_DEPRECATED,
   CEF_CPAIT_PRODUCT_SPECIFICATIONS,
   CEF_CPAIT_LENS_OVERLAY,
   CEF_CPAIT_DISCOUNTS,
-  CEF_CPAIT_MAX_VALUE = CEF_CPAIT_DISCOUNTS,
+  CEF_CPAIT_OPTIMIZATION_GUIDE,
+#if CEF_API_ADDED(13304)
+  CEF_CPAIT_COLLABORATION_MESSAGING,
+#endif
+#if CEF_API_ADDED(13400)
+  CEF_CPAIT_CHANGE_PASSWORD,
+#endif
+#if CEF_API_ADDED(13800)
+  CEF_CPAIT_LENS_OVERLAY_HOMEWORK,
+#endif
+#if CEF_API_ADDED(14000)
+  CEF_CPAIT_AI_MODE,
+#endif
+#if CEF_API_ADDED(14400)
+  CEF_CPAIT_READING_MODE,
+  CEF_CPAIT_CONTEXTUAL_SIDE_PANEL,
+  CEF_CPAIT_JS_OPTIMIZATIONS,
+#endif
+#if CEF_API_ADDED(14700)
+  CEF_CPAIT_RECORD_REPLAY,
+  CEF_CPAIT_INDIGO,
+#endif
+#if CEF_API_ADDED(14800)
+  CEF_CPAIT_FEDERATION,
+  CEF_CPAIT_GLIC,
+#endif
+#if CEF_API_ADDED(14900)
+  CEF_CPAIT_ANCHORED_CONTEXTUAL_CUE,
+  CEF_CPAIT_WEB_AUTHN_AMBIENT_SIGNIN,
+#endif
+#if CEF_API_ADDED(15000)
+  CEF_CPAIT_AUTOFILL_PAYMENT,
+  CEF_CPAIT_MULTISTEP_FILTER,
+#endif
+#if CEF_API_ADDED(15200)
+  CEF_CPAIT_PAYMENTS_CHURNED_USERS,
+  CEF_CPAIT_FAKE_PAGE_ACTION_FOR_DEBUG,
+#endif
+#if CEF_API_ADDED(15400)
+  CEF_CPAIT_WALLET_REMINDER_NOTICE,
+#endif
+#if CEF_API_ADDED(15800)
+  CEF_CPAIT_GMAIL_OTP_OPT_IN,
+#endif
+  CEF_CPAIT_NUM_VALUES,
 } cef_chrome_page_action_icon_type_t;
 
 ///
@@ -3495,22 +3735,44 @@ typedef enum {
 /// ToolbarButtonType type.
 ///
 typedef enum {
-  CEF_CTBT_CAST = 0,
+#if CEF_API_ADDED(14000)
+  CEF_CTBT_CAST_DEPRECATED,
+#else
+  CEF_CTBT_CAST,
+#endif
+#if CEF_API_ADDED(13600)
+  CEF_CTBT_DOWNLOAD_DEPRECATED,
+  CEF_CTBT_SEND_TAB_TO_SELF_DEPRECATED,
+#else
   CEF_CTBT_DOWNLOAD,
   CEF_CTBT_SEND_TAB_TO_SELF,
+#endif
+#if CEF_API_ADDED(14000)
+  CEF_CTBT_SIDE_PANEL_DEPRECATED,
+  CEF_CTBT_MEDIA,
+#if CEF_API_ADDED(15100)
+  CEF_CTBT_TAB_SEARCH_DEPRECATED,
+#else
+  CEF_CTBT_TAB_SEARCH,
+#endif
+  CEF_CTBT_BATTERY_SAVER,
+  CEF_CTBT_AVATAR,
+#else  // !CEF_API_ADDED(14000)
   CEF_CTBT_SIDE_PANEL,
-  CEF_CTBT_MAX_VALUE = CEF_CTBT_SIDE_PANEL,
+#endif
+  CEF_CTBT_NUM_VALUES,
 } cef_chrome_toolbar_button_type_t;
 
 ///
 /// Docking modes supported by CefWindow::AddOverlay.
 ///
 typedef enum {
-  CEF_DOCKING_MODE_TOP_LEFT = 1,
+  CEF_DOCKING_MODE_TOP_LEFT,
   CEF_DOCKING_MODE_TOP_RIGHT,
   CEF_DOCKING_MODE_BOTTOM_LEFT,
   CEF_DOCKING_MODE_BOTTOM_RIGHT,
   CEF_DOCKING_MODE_CUSTOM,
+  CEF_DOCKING_MODE_NUM_VALUES,
 } cef_docking_mode_t;
 
 ///
@@ -3518,7 +3780,7 @@ typedef enum {
 ///
 typedef enum {
   // Show the window as normal.
-  CEF_SHOW_STATE_NORMAL = 1,
+  CEF_SHOW_STATE_NORMAL,
 
   // Show the window as minimized.
   CEF_SHOW_STATE_MINIMIZED,
@@ -3532,6 +3794,8 @@ typedef enum {
   // Show the window as hidden (no dock thumbnail).
   // Only supported on MacOS.
   CEF_SHOW_STATE_HIDDEN,
+
+  CEF_SHOW_STATE_NUM_VALUES,
 } cef_show_state_t;
 
 ///
@@ -3546,6 +3810,11 @@ typedef enum {
 } cef_touch_handle_state_flags_t;
 
 typedef struct _cef_touch_handle_state_t {
+  ///
+  /// Size of this structure.
+  ///
+  size_t size;
+
   ///
   /// Touch handle id. Increments for each new touch handle.
   ///
@@ -3617,16 +3886,16 @@ typedef enum {
 ///
 typedef enum {
   CEF_PERMISSION_TYPE_NONE = 0,
-  CEF_PERMISSION_TYPE_ACCESSIBILITY_EVENTS = 1 << 0,
-  CEF_PERMISSION_TYPE_AR_SESSION = 1 << 1,
-  CEF_PERMISSION_TYPE_CAMERA_PAN_TILT_ZOOM = 1 << 2,
-  CEF_PERMISSION_TYPE_CAMERA_STREAM = 1 << 3,
-  CEF_PERMISSION_TYPE_CAPTURED_SURFACE_CONTROL = 1 << 4,
-  CEF_PERMISSION_TYPE_CLIPBOARD = 1 << 5,
-  CEF_PERMISSION_TYPE_TOP_LEVEL_STORAGE_ACCESS = 1 << 6,
-  CEF_PERMISSION_TYPE_DISK_QUOTA = 1 << 7,
-  CEF_PERMISSION_TYPE_LOCAL_FONTS = 1 << 8,
-  CEF_PERMISSION_TYPE_GEOLOCATION = 1 << 9,
+  CEF_PERMISSION_TYPE_AR_SESSION = 1 << 0,
+  CEF_PERMISSION_TYPE_CAMERA_PAN_TILT_ZOOM = 1 << 1,
+  CEF_PERMISSION_TYPE_CAMERA_STREAM = 1 << 2,
+  CEF_PERMISSION_TYPE_CAPTURED_SURFACE_CONTROL = 1 << 3,
+  CEF_PERMISSION_TYPE_CLIPBOARD = 1 << 4,
+  CEF_PERMISSION_TYPE_TOP_LEVEL_STORAGE_ACCESS = 1 << 5,
+  CEF_PERMISSION_TYPE_DISK_QUOTA = 1 << 6,
+  CEF_PERMISSION_TYPE_LOCAL_FONTS = 1 << 7,
+  CEF_PERMISSION_TYPE_GEOLOCATION = 1 << 8,
+  CEF_PERMISSION_TYPE_HAND_TRACKING = 1 << 9,
   CEF_PERMISSION_TYPE_IDENTITY_PROVIDER = 1 << 10,
   CEF_PERMISSION_TYPE_IDLE_DETECTION = 1 << 11,
   CEF_PERMISSION_TYPE_MIC_STREAM = 1 << 12,
@@ -3639,8 +3908,24 @@ typedef enum {
   CEF_PERMISSION_TYPE_REGISTER_PROTOCOL_HANDLER = 1 << 19,
   CEF_PERMISSION_TYPE_STORAGE_ACCESS = 1 << 20,
   CEF_PERMISSION_TYPE_VR_SESSION = 1 << 21,
-  CEF_PERMISSION_TYPE_WINDOW_MANAGEMENT = 1 << 22,
-  CEF_PERMISSION_TYPE_FILE_SYSTEM_ACCESS = 1 << 23,
+  CEF_PERMISSION_TYPE_WEB_APP_INSTALLATION = 1 << 22,
+  CEF_PERMISSION_TYPE_WINDOW_MANAGEMENT = 1 << 23,
+  CEF_PERMISSION_TYPE_FILE_SYSTEM_ACCESS = 1 << 24,
+#if CEF_API_ADDED(15000)
+  CEF_PERMISSION_TYPE_LOCAL_NETWORK_ACCESS_DEPRECATED = 1 << 25,
+#elif CEF_API_ADDED(13600)
+  CEF_PERMISSION_TYPE_LOCAL_NETWORK_ACCESS = 1 << 25,
+#endif
+#if CEF_API_ADDED(14500)
+  CEF_PERMISSION_TYPE_LOCAL_NETWORK = 1 << 26,
+  CEF_PERMISSION_TYPE_LOOPBACK_NETWORK = 1 << 27,
+#endif
+#if CEF_API_ADDED(14700)
+  CEF_PERMISSION_TYPE_SENSORS = 1 << 28,
+#endif
+#if CEF_API_ADDED(15600)
+  CEF_PERMISSION_TYPE_AMBIENT_LOGIN = 1 << 29,
+#endif
 } cef_permission_request_types_t;
 
 ///
@@ -3668,6 +3953,8 @@ typedef enum {
   /// UI) then any related promises may remain unresolved.
   ///
   CEF_PERMISSION_RESULT_IGNORE,
+
+  CEF_PERMISSION_RESULT_NUM_VALUES,
 } cef_permission_request_result_t;
 
 ///
@@ -3685,6 +3972,8 @@ typedef enum {
 
   /// Expired certificate. Loads the "expired_cert.pem" file.
   CEF_TEST_CERT_EXPIRED,
+
+  CEF_TEST_CERT_NUM_VALUES,
 } cef_test_cert_type_t;
 
 ///
@@ -3698,6 +3987,8 @@ typedef enum {
   /// Request context preferences registered each time a new CefRequestContext
   /// is created.
   CEF_PREFERENCES_TYPE_REQUEST_CONTEXT,
+
+  CEF_PREFERENCES_TYPE_NUM_VALUES,
 } cef_preferences_type_t;
 
 ///
@@ -3846,6 +4137,7 @@ typedef enum {
   CEF_COLOR_VARIANT_NEUTRAL,
   CEF_COLOR_VARIANT_VIBRANT,
   CEF_COLOR_VARIANT_EXPRESSIVE,
+  CEF_COLOR_VARIANT_NUM_VALUES,
 } cef_color_variant_t;
 
 ///
@@ -3853,7 +4145,7 @@ typedef enum {
 /// Should be kept in sync with Chromium's task_manager::Task::Type type.
 ///
 typedef enum {
-  CEF_TASK_TYPE_UNKNOWN = 0,
+  CEF_TASK_TYPE_UNKNOWN,
   /// The main browser process.
   CEF_TASK_TYPE_BROWSER,
   /// A graphics process.
@@ -3868,8 +4160,12 @@ typedef enum {
   CEF_TASK_TYPE_EXTENSION,
   /// A browser plugin guest process.
   CEF_TASK_TYPE_GUEST,
+#if CEF_API_ADDED(14000)
+  CEF_TASK_TYPE_PLUGIN_DEPRECATED,
+#else
   /// A plugin process.
   CEF_TASK_TYPE_PLUGIN,
+#endif
   /// A sandbox helper process
   CEF_TASK_TYPE_SANDBOX_HELPER,
   /// A dedicated worker running on the renderer process.
@@ -3878,12 +4174,19 @@ typedef enum {
   CEF_TASK_TYPE_SHARED_WORKER,
   /// A service worker running on the renderer process.
   CEF_TASK_TYPE_SERVICE_WORKER,
+
+  CEF_TASK_TYPE_NUM_VALUES,
 } cef_task_type_t;
 
 ///
 /// Structure representing task information provided by CefTaskManager.
 ///
 typedef struct _cef_task_info_t {
+  ///
+  /// Size of this structure.
+  ///
+  size_t size;
+
   /// The task ID.
   int64_t id;
   /// The task type.

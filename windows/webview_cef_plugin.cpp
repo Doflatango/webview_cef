@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <iostream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -220,7 +221,7 @@ void GetImeUnderlines(HIMC himc,
 			if (from >= to || to > text_length) {
 				continue;
 			}
-			cef_composition_underline_t underline = {};
+			CefCompositionUnderline underline;
 			underline.range.from = from;
 			underline.range.to = to;
 			underline.color = ColorUNDERLINE;
@@ -235,7 +236,7 @@ void GetImeUnderlines(HIMC himc,
 	}
 
 	if (underlines.empty()) {
-		cef_composition_underline_t underline = {};
+		CefCompositionUnderline underline;
 		underline.range.from = 0;
 		underline.range.to = static_cast<uint32_t>(text_length);
 		underline.color = ColorUNDERLINE;
@@ -255,15 +256,20 @@ void GetImeUnderlines(HIMC himc,
 	flutter::BinaryMessenger* messenger;
 
 	CefRefPtr<WebviewApp> app;
-	CefMainArgs mainArgs;
 
 	void startCEF(CefSettings cefs) {
-		CefWindowInfo window_info;
-		CefBrowserSettings settings;
-		window_info.SetAsWindowless(nullptr);
-
+		CefMainArgs mainArgs(::GetModuleHandle(nullptr));
+		cefs.no_sandbox = true;
 		cefs.windowless_rendering_enabled = true;
-		CefInitialize(mainArgs, cefs, app.get(), nullptr);
+		if (!CefInitialize(mainArgs, cefs, app.get(), nullptr)) {
+			const int exit_code = CefGetExitCode();
+			const std::string err =
+				"[webview_cef] CefInitialize failed (exit_code=" +
+				std::to_string(exit_code) + ").\n";
+			std::cerr << err;
+			::OutputDebugStringA(err.c_str());
+			return;
+		}
 		CefRunMessageLoop();
 		CefShutdown();
 	}
@@ -485,6 +491,14 @@ void GetImeUnderlines(HIMC himc,
 		}
 
 		switch (message) {
+		case WM_LBUTTONDOWN:
+		case WM_RBUTTONDOWN:
+		case WM_MBUTTONDOWN:
+		case WM_XBUTTONDOWN:
+			if (ime_composing_) {
+				CompleteSystemImeComposition(handler.get());
+			}
+			return ::DefSubclassProc(hwnd, message, wparam, lparam);
 		case WM_IME_SETCONTEXT: {
 			// Let CEF draw the composition string; keep the OS candidate window.
 			LPARAM modified = lparam & ~ISC_SHOWUICOMPOSITIONWINDOW;
@@ -659,6 +673,42 @@ void GetImeUnderlines(HIMC himc,
 		::ImmReleaseContext(flutter_view_hwnd_, himc);
 	}
 
+	void WebviewCefPlugin::CompleteSystemImeComposition(WebviewHandler* handler) {
+		if (!flutter_view_hwnd_ || !ime_composing_) return;
+
+		HIMC himc = ::ImmGetContext(flutter_view_hwnd_);
+		if (himc) {
+			// Ask the IME to commit the active composition synchronously before
+			// the mouse click moves focus/caret to another element.
+			::ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_COMPLETE, 0);
+		}
+
+		// Fallback if the IME did not finish composition synchronously.
+		if (ime_composing_) {
+			ime_composing_ = false;
+			composingText = false;
+			if (himc) {
+				canceling_ime_ = true;
+				::ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+				canceling_ime_ = false;
+			}
+			// Discard any asynchronously posted composition/end messages from
+			// CPS_COMPLETE so they do not commit the text a second time.
+			MSG msg;
+			while (::PeekMessageW(&msg, flutter_view_hwnd_,
+			                      WM_IME_ENDCOMPOSITION, WM_IME_COMPOSITION,
+			                      PM_REMOVE)) {
+			}
+			if (handler) {
+				handler->ImeFinishComposingText(false);
+			}
+		}
+
+		if (himc) {
+			::ImmReleaseContext(flutter_view_hwnd_, himc);
+		}
+	}
+
 	void WebviewCefPlugin::CancelSystemImeComposition() {
 		if (!flutter_view_hwnd_) return;
 		if (ime_composing_) {
@@ -737,7 +787,7 @@ void GetImeUnderlines(HIMC himc,
 					CefString cTextStr(*text);
 
 					std::vector<CefCompositionUnderline> underlines;
-					cef_composition_underline_t underline = {};
+					CefCompositionUnderline underline;
 					underline.range.from = 0;
 					underline.range.to = static_cast<int>(cTextStr.length());
 					underline.color = ColorUNDERLINE;

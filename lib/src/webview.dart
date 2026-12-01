@@ -53,7 +53,15 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
   @override
   WebViewController get _imeController => _controller;
 
+  void _onControllerChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
+
   void _bindController(WebViewController controller) {
+    controller.addListener(_onControllerChanged);
+
     controller._onIMEComposionPositionChanged = (x, y, width, height) {
       final renderObject = _key.currentContext?.findRenderObject();
       if (renderObject is! RenderBox || !renderObject.attached) return;
@@ -83,6 +91,7 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
   }
 
   void _unbindController(WebViewController controller) {
+    controller.removeListener(_onControllerChanged);
     controller._onIMEComposionPositionChanged = null;
     controller._onFocusRequested = null;
     controller._onTakeFocus = null;

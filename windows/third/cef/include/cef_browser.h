@@ -249,7 +249,7 @@ class CefPdfPrintCallback : public virtual CefBaseRefCounted {
   /// is the output path. |ok| will be true if the printing completed
   /// successfully or false otherwise.
   ///
-  /*--cef()--*/
+  /*--cef(optional_param=path)--*/
   virtual void OnPdfPrintFinished(const CefString& path, bool ok) = 0;
 };
 
@@ -325,35 +325,74 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
       CefRefPtr<CefRequestContext> request_context);
 
   ///
+  /// Returns the browser (if any) with the specified identifier.
+  ///
+  /*--cef()--*/
+  static CefRefPtr<CefBrowser> GetBrowserByIdentifier(int browser_id);
+
+  ///
   /// Returns the hosted browser object.
   ///
   /*--cef()--*/
   virtual CefRefPtr<CefBrowser> GetBrowser() = 0;
 
   ///
-  /// Request that the browser close. The JavaScript 'onbeforeunload' event will
-  /// be fired. If |force_close| is false the event handler, if any, will be
-  /// allowed to prompt the user and the user can optionally cancel the close.
-  /// If |force_close| is true the prompt will not be displayed and the close
-  /// will proceed. Results in a call to CefLifeSpanHandler::DoClose() if the
-  /// event handler allows the close or if |force_close| is true. See
-  /// CefLifeSpanHandler::DoClose() documentation for additional usage
-  /// information.
+  /// Request that the browser close. Closing a browser is a multi-stage process
+  /// that may complete either synchronously or asynchronously, and involves
+  /// callbacks such as CefLifeSpanHandler::DoClose (Alloy style only),
+  /// CefLifeSpanHandler::OnBeforeClose, and a top-level window close handler
+  /// such as CefWindowDelegate::CanClose (or platform-specific equivalent). In
+  /// some cases a close request may be delayed or canceled by the user. Using
+  /// TryCloseBrowser() instead of CloseBrowser() is recommended for most use
+  /// cases. See CefLifeSpanHandler::DoClose() documentation for detailed usage
+  /// and examples.
+  ///
+  /// If |force_close| is false then JavaScript unload handlers, if any, may be
+  /// fired and the close may be delayed or canceled by the user. If
+  /// |force_close| is true then the user will not be prompted and the close
+  /// will proceed immediately (possibly asynchronously). If browser close is
+  /// delayed and not canceled the default behavior is to call the top-level
+  /// window close handler once the browser is ready to be closed. This default
+  /// behavior can be changed for Alloy style browsers by implementing
+  /// CefLifeSpanHandler::DoClose(). IsReadyToBeClosed() can be used to detect
+  /// mandatory browser close events when customizing close behavior on the
+  /// browser process UI thread.
   ///
   /*--cef()--*/
   virtual void CloseBrowser(bool force_close) = 0;
 
   ///
-  /// Helper for closing a browser. Call this method from the top-level window
-  /// close handler (if any). Internally this calls CloseBrowser(false) if the
-  /// close has not yet been initiated. This method returns false while the
-  /// close is pending and true after the close has completed. See
-  /// CloseBrowser() and CefLifeSpanHandler::DoClose() documentation for
-  /// additional usage information. This method must be called on the browser
-  /// process UI thread.
+  /// Helper for closing a browser. This is similar in behavior to
+  /// CLoseBrowser(false) but returns a boolean to reflect the immediate close
+  /// status. Call this method from a top-level window close handler such as
+  /// CefWindowDelegate::CanClose (or platform-specific equivalent) to request
+  /// that the browser close, and return the result to indicate if the window
+  /// close should proceed. Returns false if the close will be delayed
+  /// (JavaScript unload handlers triggered but still pending) or true if the
+  /// close will proceed immediately (possibly asynchronously). See
+  /// CloseBrowser() documentation for additional usage information. This method
+  /// must be called on the browser process UI thread.
   ///
   /*--cef()--*/
   virtual bool TryCloseBrowser() = 0;
+
+  ///
+  /// Returns true if the browser is ready to be closed, meaning that the close
+  /// has already been initiated and that JavaScript unload handlers have
+  /// already executed or should be ignored. This can be used from a top-level
+  /// window close handler such as CefWindowDelegate::CanClose (or
+  /// platform-specific equivalent) to distringuish between potentially
+  /// cancelable browser close events (like the user clicking the top-level
+  /// window close button before browser close has started) and mandatory
+  /// browser close events (like JavaScript `window.close()` or after browser
+  /// close has started in response to [Try]CloseBrowser()). Not completing the
+  /// browser close for mandatory close events (when this method returns true)
+  /// will leave the browser in a partially closed state that interferes with
+  /// proper functioning. See CloseBrowser() documentation for additional usage
+  /// information. This method must be called on the browser process UI thread.
+  ///
+  /*--cef()--*/
+  virtual bool IsReadyToBeClosed() = 0;
 
   ///
   /// Set whether the browser is focused.
@@ -378,6 +417,13 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
   ///
   /*--cef()--*/
   virtual CefWindowHandle GetOpenerWindowHandle() = 0;
+
+  ///
+  /// Retrieve the unique identifier of the browser that opened this browser.
+  /// Will return 0 for non-popup browsers.
+  ///
+  /*--cef()--*/
+  virtual int GetOpenerIdentifier() = 0;
 
   ///
   /// Returns true if this browser is wrapped in a CefBrowserView.
@@ -661,12 +707,24 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
   virtual void WasHidden(bool hidden) = 0;
 
   ///
-  /// Send a notification to the browser that the screen info has changed. The
-  /// browser will then call CefRenderHandler::GetScreenInfo to update the
-  /// screen information with the new values. This simulates moving the webview
-  /// window from one display to another, or changing the properties of the
-  /// current display. This method is only used when window rendering is
-  /// disabled.
+  /// Notify the browser that screen information has changed. Updated
+  /// information will be sent to the renderer process to configure screen size
+  /// and position values used by CSS and JavaScript (window.deviceScaleFactor,
+  /// window.screenX/Y, window.outerWidth/Height, etc.). For background see
+  /// https://chromiumembedded.github.io/cef/general_usage#coordinate-systems
+  ///
+  /// This method is used with (a) windowless rendering and (b) windowed
+  /// rendering with external (client-provided) root window.
+  ///
+  /// With windowless rendering the browser will call
+  /// CefRenderHandler::GetScreenInfo, CefRenderHandler::GetRootScreenRect and
+  /// CefRenderHandler::GetViewRect. This simulates moving or resizing the root
+  /// window in the current display, moving the root window from one display to
+  /// another, or changing the properties of the current display.
+  ///
+  /// With windowed rendering the browser will call
+  /// CefDisplayHandler::GetRootWindowScreenRect and use the associated
+  /// display properties.
   ///
   /*--cef()--*/
   virtual void NotifyScreenInfoChanged() = 0;
@@ -688,6 +746,7 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
 
   ///
   /// Send a key event to the browser.
+  /// DEPRECATED: Use SendKeyboardEvent with CefKeyboardInputEvent instead.
   ///
   /*--cef()--*/
   virtual void SendKeyEvent(const CefKeyEvent& event) = 0;
@@ -695,6 +754,7 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
   ///
   /// Send a mouse click event to the browser. The |x| and |y| coordinates are
   /// relative to the upper-left corner of the view.
+  /// DEPRECATED: Use SendMouseEvent with CefMouseInputEvent instead.
   ///
   /*--cef()--*/
   virtual void SendMouseClickEvent(const CefMouseEvent& event,
@@ -705,6 +765,7 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
   ///
   /// Send a mouse move event to the browser. The |x| and |y| coordinates are
   /// relative to the upper-left corner of the view.
+  /// DEPRECATED: Use SendMouseEvent with CefMouseInputEvent instead.
   ///
   /*--cef()--*/
   virtual void SendMouseMoveEvent(const CefMouseEvent& event,
@@ -717,6 +778,7 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
   /// respectively. In order to scroll inside select popups with window
   /// rendering disabled CefRenderHandler::GetScreenPoint should be implemented
   /// properly.
+  /// DEPRECATED: Use SendWheelEvent with CefWheelInputEvent instead.
   ///
   /*--cef()--*/
   virtual void SendMouseWheelEvent(const CefMouseEvent& event,
@@ -724,7 +786,26 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
                                    int deltaY) = 0;
 
   ///
-  /// Send a touch event to the browser for a windowless browser.
+  /// Send a portable touch event to web content. Supports off-screen and native
+  /// browser views with Chromium input routing, including out-of-process
+  /// frames. May be called on any thread. Coordinates are in DIPs relative to
+  /// the upper-left corner of the browser view.
+  ///
+  /// Send coherent pressed/moved/released or cancelled sequences with a unique
+  /// ID for each active contact. Delivers raw DOM touch events and lets
+  /// Chromium recognize gestures. Web-content processing and
+  /// CefInputHandler::OnPreGestureEvent apply to the generated gestures.
+  /// Invalid event data is ignored with a warning. Invalid contact sequencing
+  /// is silently ignored.
+  ///
+  /// For windowed browsers, events enter the native browser view's touch-
+  /// processing path, including gesture recognition and touch acknowledgments.
+  /// This does not synthesize native OS touch events or require a physical
+  /// touchscreen or --touch-events=enabled. The caller must manage browser
+  /// focus.
+  ///
+  /// To submit an already recognized gesture without raw touch delivery or
+  /// touch recognition, use SendGestureEvent with CefGestureInputEvent instead.
   ///
   /*--cef()--*/
   virtual void SendTouchEvent(const CefTouchEvent& event) = 0;
@@ -746,8 +827,8 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
   /// Returns the maximum rate in frames per second (fps) that
   /// CefRenderHandler::OnPaint will be called for a windowless browser. The
   /// actual fps may be lower if the browser cannot generate frames at the
-  /// requested rate. The minimum value is 1 and the maximum value is 60
-  /// (default 30). This method can only be called on the UI thread.
+  /// requested rate. The minimum value is 1 and the default value is 30. This
+  /// method can only be called on the UI thread.
   ///
   /*--cef()--*/
   virtual int GetWindowlessFrameRate() = 0;
@@ -756,22 +837,25 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
   /// Set the maximum rate in frames per second (fps) that CefRenderHandler::
   /// OnPaint will be called for a windowless browser. The actual fps may be
   /// lower if the browser cannot generate frames at the requested rate. The
-  /// minimum value is 1 and the maximum value is 60 (default 30). Can also be
-  /// set at browser creation via CefBrowserSettings.windowless_frame_rate.
+  /// minimum value is 1 and the default value is 30. Can also be set at browser
+  /// creation via CefBrowserSettings.windowless_frame_rate.
   ///
   /*--cef()--*/
   virtual void SetWindowlessFrameRate(int frame_rate) = 0;
 
   ///
-  /// Begins a new composition or updates the existing composition. Blink has a
-  /// special node (a composition node) that allows the input method to change
-  /// text without affecting other DOM nodes. |text| is the optional text that
-  /// will be inserted into the composition node. |underlines| is an optional
-  /// set of ranges that will be underlined in the resulting text.
+  /// Begins a new composition or updates the existing composition. |text| is
+  /// the optional composition text to insert. |underlines| is an optional set
+  /// of styles for ranges relative to the beginning of the composition text.
   /// |replacement_range| is an optional range of the existing text that will be
-  /// replaced. |selection_range| is an optional range of the resulting text
-  /// that will be selected after insertion or replacement. The
-  /// |replacement_range| value is only used on OS X.
+  /// replaced. |selection_range| must be a valid range, relative to the
+  /// beginning of the composition text, that will be selected after insertion
+  /// or replacement. A collapsed range specifies the cursor position. Text
+  /// offsets and ranges are measured in UTF-16 code units. An empty |text|
+  /// cancels the composition, if any, and can delete the current selection.
+  ///
+  /// IME methods should be called with an editable element focused. Calls with
+  /// a non-editable target may dispatch DOM events without changing its text.
   ///
   /// This method may be called multiple times as the composition changes. When
   /// the client is done making changes the composition should either be
@@ -795,13 +879,15 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
       const CefRange& selection_range) = 0;
 
   ///
-  /// Completes the existing composition by optionally inserting the specified
-  /// |text| into the composition node. |replacement_range| is an optional range
-  /// of the existing text that will be replaced. |relative_cursor_pos| is where
-  /// the cursor will be positioned relative to the current cursor position. See
-  /// comments on ImeSetComposition for usage. The |replacement_range| and
-  /// |relative_cursor_pos| values are only used on OS X.
-  /// This method is only used when window rendering is disabled.
+  /// Inserts |text| and completes the existing composition, if any.
+  /// |replacement_range| is an optional range of the existing text that will be
+  /// replaced, preserving the current selection. When |replacement_range| is
+  /// not specified, |relative_cursor_pos| positions the cursor relative to the
+  /// end of the inserted text. Text offsets and ranges are measured in UTF-16
+  /// code units. An empty |text| can delete the current selection or
+  /// composition text. To apply the current composition text without replacing
+  /// it, call ImeFinishComposingText. See comments on ImeSetComposition for
+  /// usage. This method is only used when window rendering is disabled.
   ///
   /*--cef(optional_param=text)--*/
   virtual void ImeCommitText(const CefString& text,
@@ -810,18 +896,17 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
 
   ///
   /// Completes the existing composition by applying the current composition
-  /// node contents. If |keep_selection| is false the current selection, if any,
-  /// will be discarded. See comments on ImeSetComposition for usage. This
+  /// text. If |keep_selection| is false the cursor moves to the end of the
+  /// composition text. See comments on ImeSetComposition for usage. This
   /// method is only used when window rendering is disabled.
   ///
   /*--cef()--*/
   virtual void ImeFinishComposingText(bool keep_selection) = 0;
 
   ///
-  /// Cancels the existing composition and discards the composition node
-  /// contents without applying them. See comments on ImeSetComposition for
-  /// usage.
-  /// This method is only used when window rendering is disabled.
+  /// Cancels the existing composition and discards the composition text
+  /// without applying it. See comments on ImeSetComposition for usage. This
+  /// method is only used when window rendering is disabled.
   ///
   /*--cef()--*/
   virtual void ImeCancelComposition() = 0;
@@ -939,14 +1024,19 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
                                     const CefSize& max_size) = 0;
 
   ///
-  /// Set whether the browser's audio is muted.
+  /// Set whether the browser's audio is muted. This method does not affect the
+  /// muting of audio output caused by capture via CefAudioHandler. Calling this
+  /// method with false will not restore normal audio playback while capture is
+  /// active.
   ///
   /*--cef()--*/
   virtual void SetAudioMuted(bool mute) = 0;
 
   ///
-  /// Returns true if the browser's audio is muted.  This method can only be
-  /// called on the UI thread.
+  /// Returns true if the browser's audio is muted. This method can only be
+  /// called on the UI thread. The returned value does not reflect the muting of
+  /// audio output caused by capture via CefAudioHandler and may be false while
+  /// capture is active.
   ///
   /*--cef()--*/
   virtual bool IsAudioMuted() = 0;
@@ -976,17 +1066,21 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
   virtual void ExitFullscreen(bool will_cause_resize) = 0;
 
   ///
-  /// Returns true if a Chrome command is supported and enabled. Values for
-  /// |command_id| can be found in the cef_command_ids.h file. This method can
-  /// only be called on the UI thread. Only used with Chrome style.
+  /// Returns true if a Chrome command is supported and enabled. Use the
+  /// cef_id_for_command_id_name() function for version-safe mapping of command
+  /// IDC names from cef_command_ids.h to version-specific numerical
+  /// |command_id| values. This method can only be called on the UI thread. Only
+  /// used with Chrome style.
   ///
   /*--cef()--*/
   virtual bool CanExecuteChromeCommand(int command_id) = 0;
 
   ///
-  /// Execute a Chrome command. Values for |command_id| can be found in the
-  /// cef_command_ids.h file. |disposition| provides information about the
-  /// intended command target. Only used with Chrome style.
+  /// Execute a Chrome command. Use the cef_id_for_command_id_name()
+  /// function for version-safe mapping of command IDC names from
+  /// cef_command_ids.h to version-specific numerical |command_id| values.
+  /// |disposition| provides information about the intended command target. Only
+  /// used with Chrome style.
   ///
   /*--cef()--*/
   virtual void ExecuteChromeCommand(
@@ -1010,6 +1104,116 @@ class CefBrowserHost : public virtual CefBaseRefCounted {
   ///
   /*--cef(default_retval=CEF_RUNTIME_STYLE_DEFAULT)--*/
   virtual cef_runtime_style_t GetRuntimeStyle() = 0;
+
+#if CEF_API_ADDED(CEF_EXPERIMENTAL)
+  ///
+  /// Enable or disable CDP accessibility tree viewport collapse for this
+  /// browser. When enabled, off-screen landmarks and headings are serialized
+  /// as summaries and other off-screen nodes are pruned. Overrides the
+  /// CefBrowserSettings.ax_viewport_collapse value. If called on the UI thread
+  /// the change will be applied immediately. Otherwise, the change will be
+  /// applied asynchronously on the UI thread.
+  /// WARNING: This collapses the CDP accessibility tree and disables CDP
+  /// dynamic tree updates (nodesUpdated events). The DevTools Accessibility
+  /// panel will show an incomplete tree. Platform screen readers (NVDA, JAWS,
+  /// VoiceOver) are unaffected - they use a separate code path.
+  ///
+  /*--cef(added=experimental)--*/
+  virtual void SetAxViewportCollapse(bool enabled) = 0;
+#endif
+
+#if CEF_API_ADDED(15800)
+  ///
+  /// Send a complete portable keyboard snapshot. Key identity and text are
+  /// preserved without consulting the receiving keyboard layout. Zero timestamp
+  /// uses the dispatch time. Invalid snapshots are ignored with a warning,
+  /// including unsupported types/modifier bits, invalid nonzero DOM encodings,
+  /// negative timestamps, unterminated text buffers, and is_system_key values
+  /// other than zero or one. Supports off-screen and native browser views. May
+  /// be called on any thread.
+  ///
+  /// For windowed browsers, events are forwarded directly to the focused web-
+  /// content renderer, bypassing the native browser view's key-event entry
+  /// point. This does not dispatch input to other native controls or run native
+  /// IME processing. Browser keyboard callbacks and unhandled-event fallback
+  /// handling still apply, including Views accelerator handling.
+  ///
+  /// Text in CEF_KEY_EVENT_RAWKEYDOWN is metadata and does not generate a
+  /// CEF_KEY_EVENT_CHAR event. For ordinary portable typing, send separate
+  /// RAWKEYDOWN, CHAR, and KEYUP events. Native key conversion alone does not
+  /// perform text insertion or IME composition. For off-screen IME composition,
+  /// use ImeSetComposition and related methods.
+  ///
+  /*--cef(added=15800)--*/
+  virtual void SendKeyboardEvent(const CefKeyboardInputEvent& event) = 0;
+
+  ///
+  /// Send a portable mouse snapshot to web content. Supports off-screen and
+  /// native browser views with Chromium input routing, including out-of-process
+  /// frames. Events are injected directly into web content, bypassing native
+  /// controls and OS event synthesis. Zero timestamp uses the dispatch time.
+  /// Invalid snapshots are ignored with a warning. May be called on any thread.
+  /// Coordinates are in DIPs; provide both widget and screen positions.
+  ///
+  /// Down/up events must specify the changed button, click count, and the
+  /// held-button modifiers appropriate for that event.
+  ///
+  /// For windowed browsers, this bypasses the native browser view's mouse-
+  /// event entry point. It does not deliver events to browser chrome or Views
+  /// controls, or perform native focus/capture handling. The caller must manage
+  /// browser focus and any required native input capture. Web-content
+  /// processing and CefInputHandler::OnPreMouseEvent still apply.
+  ///
+  /*--cef(added=15800)--*/
+  virtual void SendMouseEvent(const CefMouseInputEvent& event) = 0;
+
+  ///
+  /// Send a portable gesture snapshot to web content. Supports off-screen and
+  /// native browser views with Chromium input routing, including out-of-process
+  /// frames. Events are injected directly into web content, bypassing native
+  /// controls and OS event synthesis. Zero timestamp uses the dispatch time.
+  /// Invalid snapshots are ignored with a warning. May be called on any thread.
+  /// Coordinates are in DIPs; provide both widget and screen positions.
+  ///
+  /// Send coherent begin/update/end sequences and populate only the fields
+  /// that apply to the gesture type. Chromium may consume or filter gestures
+  /// before the pre-handler, for example disabled pinch zoom.
+  ///
+  /// For windowed browsers, this bypasses the native browser view's gesture-
+  /// event entry point. It does not deliver events to browser chrome or Views
+  /// controls, or perform native focus/capture handling. The caller must manage
+  /// browser focus and any required native input capture. Web-content
+  /// processing and CefInputHandler::OnPreGestureEvent still apply.
+  ///
+  /// This submits an already recognized gesture without running a native
+  /// touch/trackpad recognizer or synthesizing the underlying DOM touch events.
+  /// For raw touch delivery and Chromium gesture recognition, use
+  /// SendTouchEvent instead.
+  ///
+  /*--cef(added=15800)--*/
+  virtual void SendGestureEvent(const CefGestureInputEvent& event) = 0;
+
+  ///
+  /// Send a portable wheel snapshot to web content. Supports off-screen and
+  /// native browser views with Chromium input routing, including out-of-process
+  /// frames. Events are injected directly into web content, bypassing native
+  /// controls and OS event synthesis. Zero timestamp uses the dispatch time.
+  /// Invalid snapshots are ignored with a warning. May be called on any thread.
+  /// Coordinates are in DIPs; provide both widget and screen positions.
+  ///
+  /// For windowed browsers, this bypasses native OS wheel-event dispatch and
+  /// translation. It does not deliver events to browser chrome or Views
+  /// controls, or perform native focus/capture handling. The caller must manage
+  /// browser focus and any required native input capture. DOM wheel listeners
+  /// and Chromium's wheel acknowledgment, scrolling and gesture processing
+  /// still apply. There is currently no CefInputHandler callback for wheels.
+  ///
+  /// Use this method for wheel/trackpad scrolling. SendGestureEvent submits
+  /// already recognized gestures and does not replace DOM wheel delivery.
+  ///
+  /*--cef(added=15800)--*/
+  virtual void SendWheelEvent(const CefWheelInputEvent& event) = 0;
+#endif  // CEF_API_ADDED(15800)
 };
 
 #endif  // CEF_INCLUDE_CEF_BROWSER_H_

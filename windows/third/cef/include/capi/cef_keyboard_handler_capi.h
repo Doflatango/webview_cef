@@ -1,4 +1,4 @@
-// Copyright (c) 2024 Marshall A. Greenblatt. All rights reserved.
+// Copyright (c) 2026 Marshall A. Greenblatt. All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions are
@@ -33,12 +33,16 @@
 // by hand. See the translator.README.txt file in the tools directory for
 // more information.
 //
-// $hash=0bfe161c51cc6378b2e8e2e2b2c017b750b46864$
+// $hash=d1855e9884ca426f15ef9833c0a81ec2228689fc$
 //
 
 #ifndef CEF_INCLUDE_CAPI_CEF_KEYBOARD_HANDLER_CAPI_H_
 #define CEF_INCLUDE_CAPI_CEF_KEYBOARD_HANDLER_CAPI_H_
 #pragma once
+
+#if defined(BUILDING_CEF_SHARED)
+#error This file cannot be included DLL-side
+#endif
 
 #include "include/capi/cef_base_capi.h"
 #include "include/capi/cef_browser_capi.h"
@@ -50,6 +54,8 @@ extern "C" {
 ///
 /// Implement this structure to handle events related to keyboard input. The
 /// functions of this structure will be called on the UI thread.
+///
+/// NOTE: This struct is allocated client-side.
 ///
 typedef struct _cef_keyboard_handler_t {
   ///
@@ -63,7 +69,8 @@ typedef struct _cef_keyboard_handler_t {
   /// event message, if any. Return true (1) if the event was handled or false
   /// (0) otherwise. If the event will be handled in on_key_event() as a
   /// keyboard shortcut set |is_keyboard_shortcut| to true (1) and return false
-  /// (0).
+  /// (0). DEPRECATED: Use cef_input_handler_t::OnPreKeyboardEvent instead,
+  /// which provides a platform-independent CefKeyboardInputEvent.
   ///
   int(CEF_CALLBACK* on_pre_key_event)(struct _cef_keyboard_handler_t* self,
                                       struct _cef_browser_t* browser,
@@ -75,7 +82,9 @@ typedef struct _cef_keyboard_handler_t {
   /// Called after the renderer and JavaScript in the page has had a chance to
   /// handle the event. |event| contains information about the keyboard event.
   /// |os_event| is the operating system event message, if any. Return true (1)
-  /// if the keyboard event was handled or false (0) otherwise.
+  /// if the keyboard event was handled or false (0) otherwise. DEPRECATED: Use
+  /// cef_input_handler_t::OnKeyboardEvent instead, which provides a platform-
+  /// independent CefKeyboardInputEvent.
   ///
   int(CEF_CALLBACK* on_key_event)(struct _cef_keyboard_handler_t* self,
                                   struct _cef_browser_t* browser,

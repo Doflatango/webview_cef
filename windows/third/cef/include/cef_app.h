@@ -59,7 +59,7 @@ class CefApp;
 /// |windows_sandbox_info| parameter is only used on Windows and may be NULL
 /// (see cef_sandbox_win.h for details).
 ///
-/*--cef(api_hash_check,optional_param=application,
+/*--cef(api_hash_check,no_stack_protector,optional_param=application,
         optional_param=windows_sandbox_info)--*/
 int CefExecuteProcess(const CefMainArgs& args,
                       CefRefPtr<CefApp> application,
@@ -72,8 +72,8 @@ int CefExecuteProcess(const CefMainArgs& args,
 /// early exit is desired (for example, due to process singleton relaunch
 /// behavior). If this function returns false then the application should exit
 /// immediately without calling any other CEF functions except, optionally,
-/// CefGetErrorCode. The |windows_sandbox_info| parameter is only used on
-/// Windows and may be NULL (see cef_sandbox_win.h for details).
+/// CefGetExitCode. The |windows_sandbox_info| parameter is only used on Windows
+/// and may be NULL (see cef_sandbox_win.h for details).
 ///
 /*--cef(api_hash_check,optional_param=application,
         optional_param=windows_sandbox_info)--*/
@@ -112,10 +112,20 @@ void CefShutdown();
 /// usage. It is recommended to enable the cef_settings_t.external_message_pump
 /// option when using this function so that
 /// CefBrowserProcessHandler::OnScheduleMessagePumpWork() callbacks can
-/// facilitate the scheduling process. This function should only be called on
-/// the main application thread and only if CefInitialize() is called with a
-/// cef_settings_t.multi_threaded_message_loop value of false. This function
-/// will not block.
+/// facilitate the scheduling process.
+///
+/// This function must be called regularly, including when external_message_pump
+/// is enabled and no OnScheduleMessagePumpWork() callback has been received.
+/// Scheduling callbacks do not provide a complete sequence of requests for
+/// processing all CEF work. A maximum interval of approximately 33 milliseconds
+/// between calls (30 calls per second) is recommended. Calling too infrequently
+/// may starve CEF work; calling too frequently may increase CPU usage.
+///
+/// This function should only be called on the main application thread and only
+/// if CefInitialize() is called with a
+/// cef_settings_t.multi_threaded_message_loop value of false. Avoid recursively
+/// calling this function; defer additional work until the active call returns.
+/// This function will not block.
 ///
 /*--cef()--*/
 void CefDoMessageLoopWork();
@@ -138,6 +148,52 @@ void CefRunMessageLoop();
 ///
 /*--cef()--*/
 void CefQuitMessageLoop();
+
+#if CEF_API_ADDED(14100)
+///
+/// Set to true before calling OS APIs on the CEF UI thread that will enter a
+/// native message loop (see usage restrictions below). Set to false after
+/// exiting the native message loop. On Windows, use the CefSetOSModalLoop
+/// function instead in cases like native top menus where resize of the browser
+/// content is not required, or in cases like printer APIs where reentrancy
+/// safety cannot be guaranteed.
+///
+/// Nested processing of Chromium tasks is disabled by default because common
+/// controls and/or printer functions may use nested native message loops that
+/// lead to unplanned reentrancy. This function re-enables nested processing in
+/// the scope of an upcoming native message loop. It must only be used in cases
+/// where the stack is reentrancy safe and processing nestable tasks is
+/// explicitly safe. Do not use in cases (like the printer example) where an OS
+/// API may experience unplanned reentrancy as a result of a new task executing
+/// immediately.
+///
+/// For instance,
+/// - The UI thread is running a message loop.
+/// - It receives a task #1 and executes it.
+/// - The task #1 implicitly starts a nested message loop. For example, via
+///   Windows APIs such as MessageBox or GetSaveFileName, or default handling
+///   of a user-initiated drag/resize operation (e.g. DefWindowProc handling of
+///   WM_SYSCOMMAND for SC_MOVE/SC_SIZE).
+/// - The UI thread receives a task #2 before or while in this second message
+///   loop.
+/// - With NestableTasksAllowed set to true, the task #2 will run right away.
+///   Otherwise, it will be executed right after task #1 completes at "thread
+///   message loop level".
+///
+/*--cef(added=14100)--*/
+void CefSetNestableTasksAllowed(bool allowed);
+
+#ifdef __cplusplus
+///
+/// Scoped helper for calling CefSetNestableTasksAllowed.
+///
+class CefScopedSetNestableTasksAllowed final {
+ public:
+  CefScopedSetNestableTasksAllowed() { CefSetNestableTasksAllowed(true); }
+  ~CefScopedSetNestableTasksAllowed() { CefSetNestableTasksAllowed(false); }
+};
+#endif  // __cplusplus
+#endif
 
 ///
 /// Implement this interface to provide handler implementations. Methods will be

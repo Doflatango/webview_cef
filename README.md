@@ -6,7 +6,7 @@ Flutter Desktop WebView backed by CEF (Chromium Embedded Framework).
 
 ## Requirements
 
-- Windows 7+
+- Windows 10+
 - macOS 10.12+
 
 ## How To Use
@@ -24,7 +24,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   initCEFProcesses();
 ```
 
-When building the project for the first time, a prebuilt cef bin package (200MB, link in release) will be downloaded automatically, so you may wait for a longer time if you are building the project for the first time.
+Before building on Windows, download the CEF `158.0.6+g23f1736+chromium-158.0.8127.89` (windows64 Standard Distribution) binaries from [Spotify CEF Builds](https://cef-builds.spotifycdn.com/index.html), build `libcef_dll_wrapper` (`Debug=/MDd`, `Release=/MD`, `USE_SANDBOX=OFF`, `api_version=15800`), and place the outputs into `windows/cefbins/{debug,release,resources}/`.
 
 ## macOS
 

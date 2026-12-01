@@ -142,6 +142,34 @@ class _BrowserViewState extends State<BrowserView> with AutomaticKeepAliveClient
 
   WebViewController get _controller => widget.webViewTabController.webViewController;
   final _textController = TextEditingController();
+  bool _pdfBackgroundsEnabled = true;
+
+  // Paper sizes in microns (1 inch = 25400 microns, 1 mm = 1000 microns).
+  static const int _a4WidthMicrons = 210000;
+  static const int _a4HeightMicrons = 297000;
+  // Mobile screen size (~390x844 CSS px @ 96 DPI).
+  static const int _mobileWidthMicrons = 103188;
+  static const int _mobileHeightMicrons = 223308;
+
+  Future<void> _printToPDF({int? pageWidth, int? pageHeight}) async {
+    final tempDir = await getTemporaryDirectory();
+    final filepath = join(tempDir.path, 'a.pdf');
+    final ok = await _controller.printToPDF(
+      filepath: filepath,
+      pageWidth: pageWidth,
+      pageHeight: pageHeight,
+      backgroundsEnabled: _pdfBackgroundsEnabled,
+    );
+    if (ok) {
+      debugPrint('PDF file wrote at $filepath (backgroundsEnabled: $_pdfBackgroundsEnabled)');
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(this.context).showSnackBar(
+      SnackBar(
+        content: Text(ok ? 'PDF saved: $filepath' : 'Failed to export PDF'),
+      ),
+    );
+  }
 
   @override
   void initState() {
@@ -260,15 +288,68 @@ class _BrowserViewState extends State<BrowserView> with AutomaticKeepAliveClient
             ),
             SizedBox(
               height: 48,
-              child: MaterialButton(
-                onPressed: () async {
-                  final tempDir = await getTemporaryDirectory();
-                  final ok = await _controller.printToPDF(filepath: join(tempDir.path, 'a.pdf'));
-                  if (ok) {
-                    print('PDF file wrote at ${join(tempDir.path, 'a.pdf')}');
+              child: PopupMenuButton<String>(
+                tooltip: 'Print to PDF',
+                icon: const Icon(Icons.picture_as_pdf),
+                onSelected: (value) {
+                  switch (value) {
+                    case 'default':
+                      _printToPDF();
+                      break;
+                    case 'a4':
+                      _printToPDF(
+                        pageWidth: _a4WidthMicrons,
+                        pageHeight: _a4HeightMicrons,
+                      );
+                      break;
+                    case 'mobile':
+                      _printToPDF(
+                        pageWidth: _mobileWidthMicrons,
+                        pageHeight: _mobileHeightMicrons,
+                      );
+                      break;
                   }
                 },
-                child: const Icon(Icons.picture_as_pdf),
+                itemBuilder: (BuildContext context) {
+                  return [
+                    const PopupMenuItem<String>(
+                      value: 'default',
+                      child: Text('默认'),
+                    ),
+                    const PopupMenuItem<String>(
+                      value: 'a4',
+                      child: Text('A4 纸尺寸 (210×297mm)'),
+                    ),
+                    const PopupMenuItem<String>(
+                      value: 'mobile',
+                      child: Text('手机屏幕尺寸 (390×844)'),
+                    ),
+                    const PopupMenuDivider(),
+                    PopupMenuItem<String>(
+                      enabled: false,
+                      child: StatefulBuilder(
+                        builder: (context, setMenuState) {
+                          return Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              const Text(
+                                '打印背景',
+                                style: TextStyle(color: Colors.black87),
+                              ),
+                              Switch(
+                                value: _pdfBackgroundsEnabled,
+                                onChanged: (val) {
+                                  setState(() => _pdfBackgroundsEnabled = val);
+                                  setMenuState(() {});
+                                },
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                    ),
+                  ];
+                },
               ),
             ),
           ],

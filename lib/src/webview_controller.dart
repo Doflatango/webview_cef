@@ -390,7 +390,7 @@ class WebViewController extends ChangeNotifier {
   /// If successes, returns true and file will be saved at [filepath].
   /// The output paper size can be specified by [pageWidth] and [pageHeight] in
   /// microns, if either of these values is less than or equal to zero then the
-  /// default paper size (A4) will be used.
+  /// default paper size (Letter, 8.5 x 11 inches) will be used.
   /// Set [backgroundsEnabled] to true to print background graphics or false to
   /// not print background graphics.
   Future<bool> printToPDF({
@@ -439,9 +439,12 @@ class WebViewController extends ChangeNotifier {
     return _broswerChannel.invokeMethod('unfocus');
   }
 
+  bool get _isBrowserReady =>
+      !_isDisposed && _channelsReady && _creatingCompleter.isCompleted;
+
   /// Moves the virtual cursor to [position].
   Future<void> _cursorMove(Offset position, {int modifiers = 0}) async {
-    if (_isDisposed || !_channelsReady) return;
+    if (!_isBrowserReady) return;
 
     return _broswerChannel.invokeMethod(
       'cursorMove',
@@ -450,7 +453,7 @@ class WebViewController extends ChangeNotifier {
   }
 
   Future<void> _cursorDragging(Offset position, {int modifiers = 0}) async {
-    if (_isDisposed || !_channelsReady) return;
+    if (!_isBrowserReady) return;
 
     return _broswerChannel.invokeMethod(
       'cursorDragging',
@@ -459,7 +462,7 @@ class WebViewController extends ChangeNotifier {
   }
 
   Future<void> _cursorLeave(Offset position, {int modifiers = 0}) async {
-    if (_isDisposed || !_channelsReady) return;
+    if (!_isBrowserReady) return;
 
     return _broswerChannel.invokeMethod(
       'cursorLeave',
@@ -468,7 +471,7 @@ class WebViewController extends ChangeNotifier {
   }
 
   Future<void> _cursorCancel() async {
-    if (_isDisposed || !_channelsReady) return;
+    if (!_isBrowserReady) return;
 
     return _broswerChannel.invokeMethod('cursorCancel');
   }
@@ -479,7 +482,7 @@ class WebViewController extends ChangeNotifier {
     int clickCount = 1,
     int modifiers = 0,
   }) async {
-    if (_isDisposed || !_channelsReady) return;
+    if (!_isBrowserReady) return;
 
     return _broswerChannel.invokeMethod(
       'cursorClickDown',
@@ -493,7 +496,7 @@ class WebViewController extends ChangeNotifier {
     int clickCount = 1,
     int modifiers = 0,
   }) async {
-    if (_isDisposed || !_channelsReady) return;
+    if (!_isBrowserReady) return;
 
     return _broswerChannel.invokeMethod(
       'cursorClickUp',
@@ -508,7 +511,7 @@ class WebViewController extends ChangeNotifier {
     int dy, {
     int modifiers = 0,
   }) async {
-    if (_isDisposed || !_channelsReady) return;
+    if (!_isBrowserReady) return;
 
     return _broswerChannel.invokeMethod(
       'setScrollDelta',
@@ -518,7 +521,7 @@ class WebViewController extends ChangeNotifier {
 
   /// Sets the surface size to the provided [size].
   Future<void> _setSize(double dpi, Size size, Offset viewOffset) async {
-    if (_isDisposed || !_channelsReady) return;
+    if (!_isBrowserReady) return;
 
     return _broswerChannel.invokeMethod(
       'setSize',
@@ -527,22 +530,22 @@ class WebViewController extends ChangeNotifier {
   }
 
   Future<void> _imeSetComposition(String text) async {
-    if (_isDisposed || !_channelsReady) return;
+    if (!_isBrowserReady) return;
     return _broswerChannel.invokeMethod('imeSetComposition', text);
   }
 
   Future<void> _imeCommitText(String text) async {
-    if (_isDisposed || !_channelsReady) return;
+    if (!_isBrowserReady) return;
     return _broswerChannel.invokeMethod('imeCommitText', text);
   }
 
   Future<void> _imeFinishComposingText() async {
-    if (_isDisposed || !_channelsReady) return;
+    if (!_isBrowserReady) return;
     return _broswerChannel.invokeMethod('imeFinishComposingText');
   }
 
   Future<void> _imeCancelComposition() async {
-    if (_isDisposed || !_channelsReady) return;
+    if (!_isBrowserReady) return;
     return _broswerChannel.invokeMethod('imeCancelComposition');
   }
 }

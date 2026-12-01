@@ -157,9 +157,6 @@ public:
     // Request that all existing browser windows close.
     void CloseAllBrowsers(bool force_close);
 
-    // Returns true if the Chrome runtime is enabled.
-    static bool IsChromeRuntimeEnabled();
-
     void sendScrollEvent(int x, int y, int deltaX, int deltaY, uint32_t modifiers = 0);
     void changeSize(float a_dpi, int width, int height);
     void updateViewOffset(int x, int y);

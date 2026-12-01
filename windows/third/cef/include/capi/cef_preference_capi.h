@@ -1,4 +1,4 @@
-// Copyright (c) 2024 Marshall A. Greenblatt. All rights reserved.
+// Copyright (c) 2026 Marshall A. Greenblatt. All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions are
@@ -33,14 +33,19 @@
 // by hand. See the translator.README.txt file in the tools directory for
 // more information.
 //
-// $hash=1c0e469a283538945834404bcd5934b9bb9a0756$
+// $hash=8362f7e46f65e00e57baab77c1641b8303229e64$
 //
 
 #ifndef CEF_INCLUDE_CAPI_CEF_PREFERENCE_CAPI_H_
 #define CEF_INCLUDE_CAPI_CEF_PREFERENCE_CAPI_H_
 #pragma once
 
+#if defined(BUILDING_CEF_SHARED)
+#error This file cannot be included DLL-side
+#endif
+
 #include "include/capi/cef_base_capi.h"
+#include "include/capi/cef_registration_capi.h"
 #include "include/capi/cef_values_capi.h"
 
 #ifdef __cplusplus
@@ -49,6 +54,8 @@ extern "C" {
 
 ///
 /// Structure that manages custom preference registrations.
+///
+/// NOTE: This struct is allocated DLL-side.
 ///
 typedef struct _cef_preference_registrar_t {
   ///
@@ -70,12 +77,67 @@ typedef struct _cef_preference_registrar_t {
   int(CEF_CALLBACK* add_preference)(struct _cef_preference_registrar_t* self,
                                     const cef_string_t* name,
                                     struct _cef_value_t* default_value);
+
+#if CEF_API_ADDED(15600)
+  ///
+  /// Override the default value of a previously registered preference. |value|
+  /// is required and must have the same type as the registered default. Its
+  /// contents will be copied. User and managed values take precedence over this
+  /// default. Returns false (0) and sets |error| if the preference is not
+  /// registered or |value| is invalid or has the wrong type. This function must
+  /// be called from within OnRegisterCustomPreferences.
+  ///
+  int(CEF_CALLBACK* set_default_preference)(
+      struct _cef_preference_registrar_t* self,
+      const cef_string_t* name,
+      struct _cef_value_t* value,
+      cef_string_t* error);
+#endif
+
+#if CEF_API_ADDED(15600)
+  ///
+  /// Returns a copy of the current default value for the preference with the
+  /// specified |name|, or NULL if the preference is not registered. This
+  /// function must be called from within OnRegisterCustomPreferences.
+  ///
+  struct _cef_value_t*(CEF_CALLBACK* get_default_preference)(
+      struct _cef_preference_registrar_t* self,
+      const cef_string_t* name);
+#endif
 } cef_preference_registrar_t;
+
+#if CEF_API_ADDED(13401)
+
+///
+/// Implemented by the client to observe preference changes and registered via
+/// cef_preference_manager_t::AddPreferenceObserver. The functions of this
+/// structure will be called on the browser process UI thread.
+///
+/// NOTE: This struct is allocated client-side.
+///
+typedef struct _cef_preference_observer_t {
+  ///
+  /// Base structure.
+  ///
+  cef_base_ref_counted_t base;
+
+  ///
+  /// Called when a preference has changed. The new value can be retrieved using
+  /// cef_preference_manager_t::GetPreference.
+  ///
+  void(CEF_CALLBACK* on_preference_changed)(
+      struct _cef_preference_observer_t* self,
+      const cef_string_t* name);
+} cef_preference_observer_t;
+
+#endif  // CEF_API_ADDED(13401)
 
 ///
 /// Manage access to preferences. Many built-in preferences are registered by
 /// Chromium. Custom preferences can be registered in
 /// cef_browser_process_handler_t::OnRegisterCustomPreferences.
+///
+/// NOTE: This struct is allocated DLL-side.
 ///
 typedef struct _cef_preference_manager_t {
   ///
@@ -134,7 +196,51 @@ typedef struct _cef_preference_manager_t {
                                     const cef_string_t* name,
                                     struct _cef_value_t* value,
                                     cef_string_t* error);
+
+#if CEF_API_ADDED(13401)
+  ///
+  /// Add an observer for preference changes. |name| is the name of the
+  /// preference to observe. If |name| is NULL then all preferences will be
+  /// observed. Observing all preferences has performance consequences and is
+  /// not recommended outside of testing scenarios. The observer will remain
+  /// registered until the returned Registration object is destroyed. This
+  /// function must be called on the browser process UI thread.
+  ///
+  struct _cef_registration_t*(CEF_CALLBACK* add_preference_observer)(
+      struct _cef_preference_manager_t* self,
+      const cef_string_t* name,
+      struct _cef_preference_observer_t* observer);
+#endif
 } cef_preference_manager_t;
+
+#if CEF_API_ADDED(13401)
+///
+/// Returns the current Chrome Variations configuration (combination of field
+/// trials and chrome://flags) as equivalent command-line switches
+/// (`--[enable|disable]-features=XXXX`, etc). These switches can be used to
+/// apply the same configuration when launching a CEF-based application. See
+/// https://developer.chrome.com/docs/web-platform/chrome-variations for
+/// background and details. Note that field trial tests are disabled by default
+/// in Official CEF builds (via the `disable_fieldtrial_testing_config=true (1)`
+/// GN flag). This function must be called on the browser process UI thread.
+///
+CEF_EXPORT void cef_preference_manager_get_chrome_variations_as_switches(
+    cef_string_list_t switches);
+#endif
+
+#if CEF_API_ADDED(13401)
+///
+/// Returns the current Chrome Variations configuration (combination of field
+/// trials and chrome://flags) as human-readable strings. This is the human-
+/// readable equivalent of the "Active Variations" section of chrome://version.
+/// See https://developer.chrome.com/docs/web-platform/chrome-variations for
+/// background and details. Note that field trial tests are disabled by default
+/// in Official CEF builds (via the `disable_fieldtrial_testing_config=true (1)`
+/// GN flag). This function must be called on the browser process UI thread.
+///
+CEF_EXPORT void cef_preference_manager_get_chrome_variations_as_strings(
+    cef_string_list_t strings);
+#endif
 
 ///
 /// Returns the global preference manager object.

@@ -1,4 +1,4 @@
-// Copyright (c) 2024 Marshall A. Greenblatt. All rights reserved.
+// Copyright (c) 2026 Marshall A. Greenblatt. All rights reserved.
 //
 // Redistribution and use in source and binary forms, with or without
 // modification, are permitted provided that the following conditions are
@@ -33,12 +33,16 @@
 // by hand. See the translator.README.txt file in the tools directory for
 // more information.
 //
-// $hash=7c786570b1c7af912a31c6f0c3d742e8aeb38fd8$
+// $hash=0d827ba26e5e225a92a8bb6c35265c15f57012d1$
 //
 
 #ifndef CEF_INCLUDE_CAPI_CEF_BROWSER_CAPI_H_
 #define CEF_INCLUDE_CAPI_CEF_BROWSER_CAPI_H_
 #pragma once
+
+#if defined(BUILDING_CEF_SHARED)
+#error This file cannot be included DLL-side
+#endif
 
 #include "include/capi/cef_base_capi.h"
 #include "include/capi/cef_devtools_message_observer_capi.h"
@@ -61,6 +65,8 @@ struct _cef_client_t;
 /// functions of this structure may be called on any thread unless otherwise
 /// indicated in the comments. When used in the render process the functions of
 /// this structure may only be called on the main thread.
+///
+/// NOTE: This struct is allocated DLL-side.
 ///
 typedef struct _cef_browser_t {
   ///
@@ -198,6 +204,8 @@ typedef struct _cef_browser_t {
 /// Callback structure for cef_browser_host_t::RunFileDialog. The functions of
 /// this structure will be called on the browser process UI thread.
 ///
+/// NOTE: This struct is allocated client-side.
+///
 typedef struct _cef_run_file_dialog_callback_t {
   ///
   /// Base structure.
@@ -217,6 +225,8 @@ typedef struct _cef_run_file_dialog_callback_t {
 ///
 /// Callback structure for cef_browser_host_t::GetNavigationEntries. The
 /// functions of this structure will be called on the browser process UI thread.
+///
+/// NOTE: This struct is allocated client-side.
 ///
 typedef struct _cef_navigation_entry_visitor_t {
   ///
@@ -242,6 +252,8 @@ typedef struct _cef_navigation_entry_visitor_t {
 /// Callback structure for cef_browser_host_t::PrintToPDF. The functions of this
 /// structure will be called on the browser process UI thread.
 ///
+/// NOTE: This struct is allocated client-side.
+///
 typedef struct _cef_pdf_print_callback_t {
   ///
   /// Base structure.
@@ -262,6 +274,8 @@ typedef struct _cef_pdf_print_callback_t {
 ///
 /// Callback structure for cef_browser_host_t::DownloadImage. The functions of
 /// this structure will be called on the browser process UI thread.
+///
+/// NOTE: This struct is allocated client-side.
 ///
 typedef struct _cef_download_image_callback_t {
   ///
@@ -288,6 +302,8 @@ typedef struct _cef_download_image_callback_t {
 /// may be called on any thread in that process unless otherwise indicated in
 /// the comments.
 ///
+/// NOTE: This struct is allocated DLL-side.
+///
 typedef struct _cef_browser_host_t {
   ///
   /// Base structure.
@@ -301,28 +317,61 @@ typedef struct _cef_browser_host_t {
       struct _cef_browser_host_t* self);
 
   ///
-  /// Request that the browser close. The JavaScript 'onbeforeunload' event will
-  /// be fired. If |force_close| is false (0) the event handler, if any, will be
-  /// allowed to prompt the user and the user can optionally cancel the close.
-  /// If |force_close| is true (1) the prompt will not be displayed and the
-  /// close will proceed. Results in a call to
-  /// cef_life_span_handler_t::do_close() if the event handler allows the close
-  /// or if |force_close| is true (1). See cef_life_span_handler_t::do_close()
-  /// documentation for additional usage information.
+  /// Request that the browser close. Closing a browser is a multi-stage process
+  /// that may complete either synchronously or asynchronously, and involves
+  /// callbacks such as cef_life_span_handler_t::DoClose (Alloy style only),
+  /// cef_life_span_handler_t::OnBeforeClose, and a top-level window close
+  /// handler such as cef_window_delegate_t::CanClose (or platform-specific
+  /// equivalent). In some cases a close request may be delayed or canceled by
+  /// the user. Using try_close_browser() instead of close_browser() is
+  /// recommended for most use cases. See cef_life_span_handler_t::do_close()
+  /// documentation for detailed usage and examples.
+  ///
+  /// If |force_close| is false (0) then JavaScript unload handlers, if any, may
+  /// be fired and the close may be delayed or canceled by the user. If
+  /// |force_close| is true (1) then the user will not be prompted and the close
+  /// will proceed immediately (possibly asynchronously). If browser close is
+  /// delayed and not canceled the default behavior is to call the top-level
+  /// window close handler once the browser is ready to be closed. This default
+  /// behavior can be changed for Alloy style browsers by implementing
+  /// cef_life_span_handler_t::do_close(). is_ready_to_be_closed() can be used
+  /// to detect mandatory browser close events when customizing close behavior
+  /// on the browser process UI thread.
   ///
   void(CEF_CALLBACK* close_browser)(struct _cef_browser_host_t* self,
                                     int force_close);
 
   ///
-  /// Helper for closing a browser. Call this function from the top-level window
-  /// close handler (if any). Internally this calls CloseBrowser(false (0)) if
-  /// the close has not yet been initiated. This function returns false (0)
-  /// while the close is pending and true (1) after the close has completed. See
-  /// close_browser() and cef_life_span_handler_t::do_close() documentation for
-  /// additional usage information. This function must be called on the browser
-  /// process UI thread.
+  /// Helper for closing a browser. This is similar in behavior to
+  /// CLoseBrowser(false (0)) but returns a boolean to reflect the immediate
+  /// close status. Call this function from a top-level window close handler
+  /// such as cef_window_delegate_t::CanClose (or platform-specific equivalent)
+  /// to request that the browser close, and return the result to indicate if
+  /// the window close should proceed. Returns false (0) if the close will be
+  /// delayed (JavaScript unload handlers triggered but still pending) or true
+  /// (1) if the close will proceed immediately (possibly asynchronously). See
+  /// close_browser() documentation for additional usage information. This
+  /// function must be called on the browser process UI thread.
   ///
   int(CEF_CALLBACK* try_close_browser)(struct _cef_browser_host_t* self);
+
+  ///
+  /// Returns true (1) if the browser is ready to be closed, meaning that the
+  /// close has already been initiated and that JavaScript unload handlers have
+  /// already executed or should be ignored. This can be used from a top-level
+  /// window close handler such as cef_window_delegate_t::CanClose (or platform-
+  /// specific equivalent) to distringuish between potentially cancelable
+  /// browser close events (like the user clicking the top-level window close
+  /// button before browser close has started) and mandatory browser close
+  /// events (like JavaScript `window.close()` or after browser close has
+  /// started in response to [Try]close_browser()). Not completing the browser
+  /// close for mandatory close events (when this function returns true (1))
+  /// will leave the browser in a partially closed state that interferes with
+  /// proper functioning. See close_browser() documentation for additional usage
+  /// information. This function must be called on the browser process UI
+  /// thread.
+  ///
+  int(CEF_CALLBACK* is_ready_to_be_closed)(struct _cef_browser_host_t* self);
 
   ///
   /// Set whether the browser is focused.
@@ -346,6 +395,12 @@ typedef struct _cef_browser_host_t {
   ///
   cef_window_handle_t(CEF_CALLBACK* get_opener_window_handle)(
       struct _cef_browser_host_t* self);
+
+  ///
+  /// Retrieve the unique identifier of the browser that opened this browser.
+  /// Will return 0 for non-popup browsers.
+  ///
+  int(CEF_CALLBACK* get_opener_identifier)(struct _cef_browser_host_t* self);
 
   ///
   /// Returns true (1) if this browser is wrapped in a cef_browser_view_t.
@@ -627,12 +682,25 @@ typedef struct _cef_browser_host_t {
   void(CEF_CALLBACK* was_hidden)(struct _cef_browser_host_t* self, int hidden);
 
   ///
-  /// Send a notification to the browser that the screen info has changed. The
-  /// browser will then call cef_render_handler_t::GetScreenInfo to update the
-  /// screen information with the new values. This simulates moving the webview
-  /// window from one display to another, or changing the properties of the
-  /// current display. This function is only used when window rendering is
-  /// disabled.
+  /// Notify the browser that screen information has changed. Updated
+  /// information will be sent to the renderer process to configure screen size
+  /// and position values used by CSS and JavaScript (window.deviceScaleFactor,
+  /// window.screenX/Y, window.outerWidth/Height, etc.). For background see
+  /// https://chromiumembedded.github.io/cef/general_usage#coordinate-systems
+  ///
+  /// This function is used with (a) windowless rendering and (b) windowed
+  /// rendering with external (client-provided) root window.
+  ///
+  /// With windowless rendering the browser will call
+  /// cef_render_handler_t::GetScreenInfo,
+  /// cef_render_handler_t::GetRootScreenRect and
+  /// cef_render_handler_t::GetViewRect. This simulates moving or resizing the
+  /// root window in the current display, moving the root window from one
+  /// display to another, or changing the properties of the current display.
+  ///
+  /// With windowed rendering the browser will call
+  /// cef_display_handler_t::GetRootWindowScreenRect and use the associated
+  /// display properties.
   ///
   void(CEF_CALLBACK* notify_screen_info_changed)(
       struct _cef_browser_host_t* self);
@@ -653,14 +721,16 @@ typedef struct _cef_browser_host_t {
       struct _cef_browser_host_t* self);
 
   ///
-  /// Send a key event to the browser.
+  /// Send a key event to the browser. DEPRECATED: Use SendKeyboardEvent with
+  /// CefKeyboardInputEvent instead.
   ///
   void(CEF_CALLBACK* send_key_event)(struct _cef_browser_host_t* self,
                                      const cef_key_event_t* event);
 
   ///
   /// Send a mouse click event to the browser. The |x| and |y| coordinates are
-  /// relative to the upper-left corner of the view.
+  /// relative to the upper-left corner of the view. DEPRECATED: Use
+  /// SendMouseEvent with CefMouseInputEvent instead.
   ///
   void(CEF_CALLBACK* send_mouse_click_event)(struct _cef_browser_host_t* self,
                                              const cef_mouse_event_t* event,
@@ -670,7 +740,8 @@ typedef struct _cef_browser_host_t {
 
   ///
   /// Send a mouse move event to the browser. The |x| and |y| coordinates are
-  /// relative to the upper-left corner of the view.
+  /// relative to the upper-left corner of the view. DEPRECATED: Use
+  /// SendMouseEvent with CefMouseInputEvent instead.
   ///
   void(CEF_CALLBACK* send_mouse_move_event)(struct _cef_browser_host_t* self,
                                             const cef_mouse_event_t* event,
@@ -682,7 +753,8 @@ typedef struct _cef_browser_host_t {
   /// values represent the movement delta in the X and Y directions
   /// respectively. In order to scroll inside select popups with window
   /// rendering disabled cef_render_handler_t::GetScreenPoint should be
-  /// implemented properly.
+  /// implemented properly. DEPRECATED: Use SendWheelEvent with
+  /// CefWheelInputEvent instead.
   ///
   void(CEF_CALLBACK* send_mouse_wheel_event)(struct _cef_browser_host_t* self,
                                              const cef_mouse_event_t* event,
@@ -690,7 +762,26 @@ typedef struct _cef_browser_host_t {
                                              int deltaY);
 
   ///
-  /// Send a touch event to the browser for a windowless browser.
+  /// Send a portable touch event to web content. Supports off-screen and native
+  /// browser views with Chromium input routing, including out-of-process
+  /// frames. May be called on any thread. Coordinates are in DIPs relative to
+  /// the upper-left corner of the browser view.
+  ///
+  /// Send coherent pressed/moved/released or cancelled sequences with a unique
+  /// ID for each active contact. Delivers raw DOM touch events and lets
+  /// Chromium recognize gestures. Web-content processing and
+  /// cef_input_handler_t::OnPreGestureEvent apply to the generated gestures.
+  /// Invalid event data is ignored with a warning. Invalid contact sequencing
+  /// is silently ignored.
+  ///
+  /// For windowed browsers, events enter the native browser view's touch-
+  /// processing path, including gesture recognition and touch acknowledgments.
+  /// This does not synthesize native OS touch events or require a physical
+  /// touchscreen or --touch-events=enabled. The caller must manage browser
+  /// focus.
+  ///
+  /// To submit an already recognized gesture without raw touch delivery or
+  /// touch recognition, use SendGestureEvent with CefGestureInputEvent instead.
   ///
   void(CEF_CALLBACK* send_touch_event)(struct _cef_browser_host_t* self,
                                        const cef_touch_event_t* event);
@@ -711,8 +802,8 @@ typedef struct _cef_browser_host_t {
   /// Returns the maximum rate in frames per second (fps) that
   /// cef_render_handler_t::OnPaint will be called for a windowless browser. The
   /// actual fps may be lower if the browser cannot generate frames at the
-  /// requested rate. The minimum value is 1 and the maximum value is 60
-  /// (default 30). This function can only be called on the UI thread.
+  /// requested rate. The minimum value is 1 and the default value is 30. This
+  /// function can only be called on the UI thread.
   ///
   int(CEF_CALLBACK* get_windowless_frame_rate)(
       struct _cef_browser_host_t* self);
@@ -721,8 +812,8 @@ typedef struct _cef_browser_host_t {
   /// Set the maximum rate in frames per second (fps) that
   /// cef_render_handler_t:: OnPaint will be called for a windowless browser.
   /// The actual fps may be lower if the browser cannot generate frames at the
-  /// requested rate. The minimum value is 1 and the maximum value is 60
-  /// (default 30). Can also be set at browser creation via
+  /// requested rate. The minimum value is 1 and the default value is 30. Can
+  /// also be set at browser creation via
   /// cef_browser_tSettings.windowless_frame_rate.
   ///
   void(CEF_CALLBACK* set_windowless_frame_rate)(
@@ -730,15 +821,19 @@ typedef struct _cef_browser_host_t {
       int frame_rate);
 
   ///
-  /// Begins a new composition or updates the existing composition. Blink has a
-  /// special node (a composition node) that allows the input function to change
-  /// text without affecting other DOM nodes. |text| is the optional text that
-  /// will be inserted into the composition node. |underlines| is an optional
-  /// set of ranges that will be underlined in the resulting text.
+  /// Begins a new composition or updates the existing composition. |text| is
+  /// the optional composition text to insert. |underlines| is an optional set
+  /// of styles for ranges relative to the beginning of the composition text.
   /// |replacement_range| is an optional range of the existing text that will be
-  /// replaced. |selection_range| is an optional range of the resulting text
-  /// that will be selected after insertion or replacement. The
-  /// |replacement_range| value is only used on OS X.
+  /// replaced. |selection_range| must be a valid range, relative to the
+  /// beginning of the composition text, that will be selected after insertion
+  /// or replacement. A collapsed range specifies the cursor position. Text
+  /// offsets and ranges are measured in UTF-16 code units. An NULL |text|
+  /// cancels the composition, if any, and can delete the current selection.
+  ///
+  /// IME functions should be called with an editable element focused. Calls
+  /// with a non-editable target may dispatch DOM events without changing its
+  /// text.
   ///
   /// This function may be called multiple times as the composition changes.
   /// When the client is done making changes the composition should either be
@@ -763,13 +858,15 @@ typedef struct _cef_browser_host_t {
       const cef_range_t* selection_range);
 
   ///
-  /// Completes the existing composition by optionally inserting the specified
-  /// |text| into the composition node. |replacement_range| is an optional range
-  /// of the existing text that will be replaced. |relative_cursor_pos| is where
-  /// the cursor will be positioned relative to the current cursor position. See
-  /// comments on ImeSetComposition for usage. The |replacement_range| and
-  /// |relative_cursor_pos| values are only used on OS X. This function is only
-  /// used when window rendering is disabled.
+  /// Inserts |text| and completes the existing composition, if any.
+  /// |replacement_range| is an optional range of the existing text that will be
+  /// replaced, preserving the current selection. When |replacement_range| is
+  /// not specified, |relative_cursor_pos| positions the cursor relative to the
+  /// end of the inserted text. Text offsets and ranges are measured in UTF-16
+  /// code units. An NULL |text| can delete the current selection or composition
+  /// text. To apply the current composition text without replacing it, call
+  /// ImeFinishComposingText. See comments on ImeSetComposition for usage. This
+  /// function is only used when window rendering is disabled.
   ///
   void(CEF_CALLBACK* ime_commit_text)(struct _cef_browser_host_t* self,
                                       const cef_string_t* text,
@@ -778,8 +875,8 @@ typedef struct _cef_browser_host_t {
 
   ///
   /// Completes the existing composition by applying the current composition
-  /// node contents. If |keep_selection| is false (0) the current selection, if
-  /// any, will be discarded. See comments on ImeSetComposition for usage. This
+  /// text. If |keep_selection| is false (0) the cursor moves to the end of the
+  /// composition text. See comments on ImeSetComposition for usage. This
   /// function is only used when window rendering is disabled.
   ///
   void(CEF_CALLBACK* ime_finish_composing_text)(
@@ -787,9 +884,9 @@ typedef struct _cef_browser_host_t {
       int keep_selection);
 
   ///
-  /// Cancels the existing composition and discards the composition node
-  /// contents without applying them. See comments on ImeSetComposition for
-  /// usage. This function is only used when window rendering is disabled.
+  /// Cancels the existing composition and discards the composition text without
+  /// applying it. See comments on ImeSetComposition for usage. This function is
+  /// only used when window rendering is disabled.
   ///
   void(CEF_CALLBACK* ime_cancel_composition)(struct _cef_browser_host_t* self);
 
@@ -907,14 +1004,19 @@ typedef struct _cef_browser_host_t {
                                               const cef_size_t* max_size);
 
   ///
-  /// Set whether the browser's audio is muted.
+  /// Set whether the browser's audio is muted. This function does not affect
+  /// the muting of audio output caused by capture via cef_audio_handler_t.
+  /// Calling this function with false (0) will not restore normal audio
+  /// playback while capture is active.
   ///
   void(CEF_CALLBACK* set_audio_muted)(struct _cef_browser_host_t* self,
                                       int mute);
 
   ///
-  /// Returns true (1) if the browser's audio is muted.  This function can only
-  /// be called on the UI thread.
+  /// Returns true (1) if the browser's audio is muted. This function can only
+  /// be called on the UI thread. The returned value does not reflect the muting
+  /// of audio output caused by capture via cef_audio_handler_t and may be false
+  /// (0) while capture is active.
   ///
   int(CEF_CALLBACK* is_audio_muted)(struct _cef_browser_host_t* self);
 
@@ -942,18 +1044,22 @@ typedef struct _cef_browser_host_t {
                                       int will_cause_resize);
 
   ///
-  /// Returns true (1) if a Chrome command is supported and enabled. Values for
-  /// |command_id| can be found in the cef_command_ids.h file. This function can
-  /// only be called on the UI thread. Only used with Chrome style.
+  /// Returns true (1) if a Chrome command is supported and enabled. Use the
+  /// cef_id_for_command_id_name() function for version-safe mapping of command
+  /// IDC names from cef_command_ids.h to version-specific numerical
+  /// |command_id| values. This function can only be called on the UI thread.
+  /// Only used with Chrome style.
   ///
   int(CEF_CALLBACK* can_execute_chrome_command)(
       struct _cef_browser_host_t* self,
       int command_id);
 
   ///
-  /// Execute a Chrome command. Values for |command_id| can be found in the
-  /// cef_command_ids.h file. |disposition| provides information about the
-  /// intended command target. Only used with Chrome style.
+  /// Execute a Chrome command. Use the cef_id_for_command_id_name() function
+  /// for version-safe mapping of command IDC names from cef_command_ids.h to
+  /// version-specific numerical |command_id| values. |disposition| provides
+  /// information about the intended command target. Only used with Chrome
+  /// style.
   ///
   void(CEF_CALLBACK* execute_chrome_command)(
       struct _cef_browser_host_t* self,
@@ -977,6 +1083,127 @@ typedef struct _cef_browser_host_t {
   ///
   cef_runtime_style_t(CEF_CALLBACK* get_runtime_style)(
       struct _cef_browser_host_t* self);
+
+#if CEF_API_ADDED(15800)
+  ///
+  /// Send a complete portable keyboard snapshot. Key identity and text are
+  /// preserved without consulting the receiving keyboard layout. Zero timestamp
+  /// uses the dispatch time. Invalid snapshots are ignored with a warning,
+  /// including unsupported types/modifier bits, invalid nonzero DOM encodings,
+  /// negative timestamps, unterminated text buffers, and is_system_key values
+  /// other than zero or one. Supports off-screen and native browser views. May
+  /// be called on any thread.
+  ///
+  /// For windowed browsers, events are forwarded directly to the focused web-
+  /// content renderer, bypassing the native browser view's key-event entry
+  /// point. This does not dispatch input to other native controls or run native
+  /// IME processing. Browser keyboard callbacks and unhandled-event fallback
+  /// handling still apply, including Views accelerator handling.
+  ///
+  /// Text in CEF_KEY_EVENT_RAWKEYDOWN is metadata and does not generate a
+  /// CEF_KEY_EVENT_CHAR event. For ordinary portable typing, send separate
+  /// RAWKEYDOWN, CHAR, and KEYUP events. Native key conversion alone does not
+  /// perform text insertion or IME composition. For off-screen IME composition,
+  /// use ImeSetComposition and related functions.
+  ///
+  void(CEF_CALLBACK* send_keyboard_event)(
+      struct _cef_browser_host_t* self,
+      const struct _cef_keyboard_input_event_t* event);
+#endif
+
+#if CEF_API_ADDED(15800)
+  ///
+  /// Send a portable mouse snapshot to web content. Supports off-screen and
+  /// native browser views with Chromium input routing, including out-of-process
+  /// frames. Events are injected directly into web content, bypassing native
+  /// controls and OS event synthesis. Zero timestamp uses the dispatch time.
+  /// Invalid snapshots are ignored with a warning. May be called on any thread.
+  /// Coordinates are in DIPs; provide both widget and screen positions.
+  ///
+  /// Down/up events must specify the changed button, click count, and the held-
+  /// button modifiers appropriate for that event.
+  ///
+  /// For windowed browsers, this bypasses the native browser view's mouse-
+  /// event entry point. It does not deliver events to browser chrome or Views
+  /// controls, or perform native focus/capture handling. The caller must manage
+  /// browser focus and any required native input capture. Web-content
+  /// processing and cef_input_handler_t::OnPreMouseEvent still apply.
+  ///
+  void(CEF_CALLBACK* send_mouse_event)(
+      struct _cef_browser_host_t* self,
+      const struct _cef_mouse_input_event_t* event);
+#endif
+
+#if CEF_API_ADDED(15800)
+  ///
+  /// Send a portable gesture snapshot to web content. Supports off-screen and
+  /// native browser views with Chromium input routing, including out-of-process
+  /// frames. Events are injected directly into web content, bypassing native
+  /// controls and OS event synthesis. Zero timestamp uses the dispatch time.
+  /// Invalid snapshots are ignored with a warning. May be called on any thread.
+  /// Coordinates are in DIPs; provide both widget and screen positions.
+  ///
+  /// Send coherent begin/update/end sequences and populate only the fields that
+  /// apply to the gesture type. Chromium may consume or filter gestures before
+  /// the pre-handler, for example disabled pinch zoom.
+  ///
+  /// For windowed browsers, this bypasses the native browser view's gesture-
+  /// event entry point. It does not deliver events to browser chrome or Views
+  /// controls, or perform native focus/capture handling. The caller must manage
+  /// browser focus and any required native input capture. Web-content
+  /// processing and cef_input_handler_t::OnPreGestureEvent still apply.
+  ///
+  /// This submits an already recognized gesture without running a native
+  /// touch/trackpad recognizer or synthesizing the underlying DOM touch events.
+  /// For raw touch delivery and Chromium gesture recognition, use
+  /// SendTouchEvent instead.
+  ///
+  void(CEF_CALLBACK* send_gesture_event)(
+      struct _cef_browser_host_t* self,
+      const struct _cef_gesture_input_event_t* event);
+#endif
+
+#if CEF_API_ADDED(15800)
+  ///
+  /// Send a portable wheel snapshot to web content. Supports off-screen and
+  /// native browser views with Chromium input routing, including out-of-process
+  /// frames. Events are injected directly into web content, bypassing native
+  /// controls and OS event synthesis. Zero timestamp uses the dispatch time.
+  /// Invalid snapshots are ignored with a warning. May be called on any thread.
+  /// Coordinates are in DIPs; provide both widget and screen positions.
+  ///
+  /// For windowed browsers, this bypasses native OS wheel-event dispatch and
+  /// translation. It does not deliver events to browser chrome or Views
+  /// controls, or perform native focus/capture handling. The caller must manage
+  /// browser focus and any required native input capture. DOM wheel listeners
+  /// and Chromium's wheel acknowledgment, scrolling and gesture processing
+  /// still apply. There is currently no cef_input_handler_t callback for
+  /// wheels.
+  ///
+  /// Use this function for wheel/trackpad scrolling. SendGestureEvent submits
+  /// already recognized gestures and does not replace DOM wheel delivery.
+  ///
+  void(CEF_CALLBACK* send_wheel_event)(
+      struct _cef_browser_host_t* self,
+      const struct _cef_wheel_input_event_t* event);
+#endif
+
+#if CEF_API_ADDED(CEF_EXPERIMENTAL)
+  ///
+  /// Enable or disable CDP accessibility tree viewport collapse for this
+  /// browser. When enabled, off-screen landmarks and headings are serialized as
+  /// summaries and other off-screen nodes are pruned. Overrides the
+  /// cef_browser_tSettings.ax_viewport_collapse value. If called on the UI
+  /// thread the change will be applied immediately. Otherwise, the change will
+  /// be applied asynchronously on the UI thread. WARNING: This collapses the
+  /// CDP accessibility tree and disables CDP dynamic tree updates (nodesUpdated
+  /// events). The DevTools Accessibility panel will show an incomplete tree.
+  /// Platform screen readers (NVDA, JAWS, VoiceOver) are unaffected - they use
+  /// a separate code path.
+  ///
+  void(CEF_CALLBACK* set_ax_viewport_collapse)(struct _cef_browser_host_t* self,
+                                               int enabled);
+#endif
 } cef_browser_host_t;
 
 ///
@@ -1012,6 +1239,12 @@ CEF_EXPORT cef_browser_t* cef_browser_host_create_browser_sync(
     const struct _cef_browser_settings_t* settings,
     struct _cef_dictionary_value_t* extra_info,
     struct _cef_request_context_t* request_context);
+
+///
+/// Returns the browser (if any) with the specified identifier.
+///
+CEF_EXPORT cef_browser_t* cef_browser_host_get_browser_by_identifier(
+    int browser_id);
 
 #ifdef __cplusplus
 }
