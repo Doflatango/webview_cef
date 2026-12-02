@@ -794,7 +794,7 @@ int64_t WebviewHandler::AttachView() {
     {
         std::lock_guard<std::mutex> lock(paint_mutex_);
         if (!texture_handler_) {
-            texture_handler_ = TextureHandler::Create();
+            texture_handler_ = TextureHandler::Create(/*prefer_gpu=*/false);
             created = true;
         }
         tid = texture_handler_->texture_id();
@@ -1420,13 +1420,17 @@ void WebviewHandler::OnPaint(CefRefPtr<CefBrowser> browser, CefRenderHandler::Pa
                             const CefRenderHandler::RectList& dirtyRects, const void* buffer, int w, int h) {
     CEF_REQUIRE_UI_THREAD();
 
+    if (type != PET_VIEW) {
+        return;
+    }
+
     std::shared_ptr<TextureHandler> texture;
     {
         std::lock_guard<std::mutex> lock(paint_mutex_);
         texture = texture_handler_;
     }
     if (texture) {
-        texture->onPaintCallback(buffer, w, h);
+        texture->OnPaint(type, dirtyRects, buffer, w, h);
     }
 }
 

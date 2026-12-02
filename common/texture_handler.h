@@ -2,6 +2,7 @@
 #define WEBVIEW_CEF_WINDOWS_TEXTURE_HANDLER
 #pragma once
 
+#include "include/cef_render_handler.h"
 #include <flutter/plugin_registrar_windows.h>
 
 #include <atomic>
@@ -11,6 +12,11 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+enum class TextureBackend {
+    kCpuPixelBuffer,
+    kD3D11GpuSurface,
+};
 
 struct RenderBenchmarkMetrics {
     std::string backend = "cpu_pixel_buffer";
@@ -42,19 +48,59 @@ struct RenderBenchmarkMetrics {
 };
 
 class TextureHandler : public std::enable_shared_from_this<TextureHandler> {
+public:
+    virtual ~TextureHandler() = default;
+
+    virtual int64_t texture_id() const = 0;
+    virtual TextureBackend backend() const = 0;
+
+    // CPU path callback (called on CEF UI thread).
+    virtual void OnPaint(CefRenderHandler::PaintElementType type,
+                         const CefRenderHandler::RectList& dirty_rects,
+                         const void* buffer,
+                         int32_t width,
+                         int32_t height) {}
+
+    // GPU path callback (called on CEF UI thread; returns false on device loss/fallback).
+    virtual bool OnAcceleratedPaint(CefRenderHandler::PaintElementType type,
+                                    const CefRenderHandler::RectList& dirty_rects,
+                                    const CefAcceleratedPaintInfo& info) {
+        return false;
+    }
+
+    virtual void Dispose() = 0;
+
+    void StartBenchmark();
+    RenderBenchmarkMetrics StopBenchmark();
+
+    static void InitTextureRegistrar(flutter::TextureRegistrar* registrar);
+    static flutter::TextureRegistrar* texture_registrar();
+
+    // Factory method: Phase 1 always returns PixelBufferTextureHandler;
+    // Phase 2 returns D3D11GpuTextureHandler when prefer_gpu == true and D3D11 is available.
+    static std::shared_ptr<TextureHandler> Create(bool prefer_gpu = false);
+
+protected:
+    bool IsBenchmarkActive() const {
+        return benchmark_active_.load(std::memory_order_relaxed);
+    }
+    void DisableBenchmark() {
+        benchmark_active_.store(false, std::memory_order_relaxed);
+    }
+    void RecordPaintBenchmark(int32_t width,
+                              int32_t height,
+                              std::chrono::steady_clock::time_point t0,
+                              std::chrono::steady_clock::time_point t1,
+                              std::chrono::steady_clock::time_point t2);
+    void RecordConsumeBenchmark(std::chrono::steady_clock::time_point start,
+                                std::chrono::steady_clock::time_point end);
+
 private:
-    int64_t texture_id_ = -1;
-    std::unique_ptr<FlutterDesktopPixelBuffer> pixel_buffer_;
-    std::vector<uint8_t> backing_pixel_buffer_;
-    std::mutex buffer_mutex_;
-    bool disposed_ = false;
-    std::unique_ptr<flutter::TextureVariant> m_texture_;
+    RenderBenchmarkMetrics::SecondBucket& GetOrCreateBucketLocked(int32_t sec_index);
 
     std::atomic<bool> benchmark_active_{false};
     std::mutex benchmark_mutex_;
     std::chrono::steady_clock::time_point benchmark_start_{};
-    std::chrono::steady_clock::time_point consume_start_{};
-    bool has_consume_start_ = false;
     int32_t benchmark_width_ = 0;
     int32_t benchmark_height_ = 0;
     int64_t benchmark_paint_count_ = 0;
@@ -66,25 +112,6 @@ private:
     std::vector<RenderBenchmarkMetrics::SecondBucket> benchmark_buckets_;
 
     static flutter::TextureRegistrar* texture_registrar_;
-    static void SwapBufferFromBgraToRgba(void* _dest, const void* _src, int width, int height);
-    static void ReleasePixelBufferCallback(void* opaque);
-    RenderBenchmarkMetrics::SecondBucket& GetOrCreateBucketLocked(int32_t sec_index);
-
-    TextureHandler();
-
-public:
-    static std::shared_ptr<TextureHandler> Create();
-    ~TextureHandler();
-
-    int64_t texture_id() const { return texture_id_; }
-
-    void onPaintCallback(const void* buffer, int32_t width, int32_t height);
-    void Dispose();
-
-    void StartBenchmark();
-    RenderBenchmarkMetrics StopBenchmark();
-
-    static void InitTextureRegistrar(flutter::TextureRegistrar* registrar);
 };
 
 #endif  // WEBVIEW_CEF_WINDOWS_TEXTURE_HANDLER
