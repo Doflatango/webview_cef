@@ -43,7 +43,7 @@ class ScrollBenchmarkResult {
 class ScrollBenchmarkRunner {
   static const Duration defaultDuration = Duration(seconds: 5);
   static const Duration scrollTickInterval = Duration(milliseconds: 16);
-  static const int scrollDeltaPerTick = 140;
+  static const int scrollDeltaPerTick = 60;
 
   static Future<ScrollBenchmarkResult> run({
     required WebViewController controller,
@@ -67,15 +67,32 @@ class ScrollBenchmarkRunner {
 
     final url = (await controller.getUrl()) ?? '';
 
-    // Scroll to top before starting so every run starts from the same offset.
-    await _safeEvalDouble(controller, '(() => { window.scrollTo(0, 0); return window.scrollY; })()');
-    await Future<void>.delayed(const Duration(milliseconds: 200));
-
     final scrollableHeight = await _safeEvalDouble(
       controller,
       'Math.max(0, document.documentElement.scrollHeight - window.innerHeight)',
     );
+
+    // Start slightly below y=0 (when page is tall enough) to leave top cushion
+    // so upward bounce legs never stall early at y=0.
+    final initialTargetY = scrollableHeight > 800 ? 400.0 : 0.0;
+    await _safeEvalDouble(
+      controller,
+      '(() => { window.scrollTo(0, ${initialTargetY.toInt()}); return window.scrollY; })()',
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 200));
+
     final scrollStartY = await _safeEvalDouble(controller, 'window.scrollY');
+
+    // Compute oscillation leg duration so the viewport continuously scrolls
+    // back and forth for the full 5s without hitting top/bottom boundaries.
+    const double estimatedPxPerSec =
+        scrollDeltaPerTick * (1000.0 / 16.0) * 0.9;
+    final double usableTravel = math.max(0.0, scrollableHeight - initialTargetY * 1.5);
+    final int legDurationMs = usableTravel > 0
+        ? ((usableTravel * 0.75) / estimatedPxPerSec * 1000.0)
+            .round()
+            .clamp(400, 1250)
+        : 1250;
 
     // Collect Flutter FrameTiming during the benchmark window.
     final frameTimings = <FrameTiming>[];
@@ -95,10 +112,9 @@ class ScrollBenchmarkRunner {
     await controller.startRenderBenchmark();
 
     final stopwatch = Stopwatch()..start();
-    final halfDurationMs = duration.inMilliseconds ~/ 2;
     int scrollEventsSent = 0;
-    bool capturedMidY = false;
-    double scrollMidY = scrollStartY;
+    bool capturedFirstTurnY = false;
+    double scrollTurnY = scrollStartY;
 
     final completer = Completer<void>();
     Timer? timer;
@@ -112,16 +128,17 @@ class ScrollBenchmarkRunner {
         return;
       }
 
-      if (!capturedMidY && elapsedMs >= halfDurationMs) {
-        capturedMidY = true;
+      if (!capturedFirstTurnY && elapsedMs >= legDurationMs) {
+        capturedFirstTurnY = true;
         unawaited(
           _safeEvalDouble(controller, 'window.scrollY').then((v) {
-            scrollMidY = v;
+            scrollTurnY = v;
           }),
         );
       }
 
-      final dy = elapsedMs < halfDurationMs ? downDy : upDy;
+      final int legIndex = elapsedMs ~/ legDurationMs;
+      final int dy = (legIndex % 2 == 0) ? downDy : upDy;
       scrollEventsSent++;
       unawaited(controller.sendScrollDelta(scrollPoint, 0, dy));
     });
@@ -135,7 +152,7 @@ class ScrollBenchmarkRunner {
     SchedulerBinding.instance.removeTimingsCallback(onTimings);
 
     final scrollEndY = await _safeEvalDouble(controller, 'window.scrollY');
-    final scrollPeakY = math.max(scrollStartY, math.max(scrollMidY, scrollEndY));
+    final scrollPeakY = math.max(scrollStartY, math.max(scrollTurnY, scrollEndY));
 
     final double durationMs = _asDouble(nativeStats['durationMs']) > 0
         ? _asDouble(nativeStats['durationMs'])
@@ -170,7 +187,7 @@ class ScrollBenchmarkRunner {
     final double flutterFps = frameTimings.length / durationSec;
 
     final now = DateTime.now();
-    final reportFile = await _resolveReportFile(now);
+    final reportFile = await _resolveReportFile(mode: mode, url: url);
     final markdown = _buildMarkdownReport(
       timestamp: now,
       scenarioLabel: scenarioLabel,
@@ -179,9 +196,10 @@ class ScrollBenchmarkRunner {
       devicePixelRatio: devicePixelRatio,
       durationMs: durationMs,
       scrollEventsSent: scrollEventsSent,
+      legDurationMs: legDurationMs,
       scrollableHeight: scrollableHeight,
       scrollStartY: scrollStartY,
-      scrollMidY: scrollMidY,
+      scrollMidY: scrollTurnY,
       scrollEndY: scrollEndY,
       nativeStats: nativeStats,
       flutterFrameCount: frameTimings.length,
@@ -248,14 +266,40 @@ class ScrollBenchmarkRunner {
     return 0.0;
   }
 
-  static Future<File> _resolveReportFile(DateTime now) async {
-    String two(int v) => v.toString().padLeft(2, '0');
-    final date = '${now.year}-${two(now.month)}-${two(now.day)}';
-    final time = '${two(now.hour)}-${two(now.minute)}-${two(now.second)}';
-    final filename = '${date}_$time.md';
+  static Future<File> _resolveReportFile({
+    required ScrollBenchmarkMode mode,
+    required String url,
+  }) async {
+    const modeDir = kReleaseMode
+        ? 'release'
+        : (kProfileMode ? 'profile' : 'debug');
+    final pageName = _resolvePageName(mode, url);
+    final filename = 'phase_$pageName.md';
 
     final baseDir = _findWorkspaceRoot() ?? Directory.current;
-    return File(p.join(baseDir.path, 'benchmark', filename));
+    return File(p.join(baseDir.path, 'benchmark', modeDir, filename));
+  }
+
+  static String _resolvePageName(ScrollBenchmarkMode mode, String url) {
+    if (mode == ScrollBenchmarkMode.stressTestPage) {
+      return 'custom_page';
+    }
+    String raw = '';
+    final uri = Uri.tryParse(url);
+    if (uri != null) {
+      if (uri.host.isNotEmpty) {
+        raw = uri.host;
+      } else if (uri.pathSegments.isNotEmpty) {
+        raw = p.basenameWithoutExtension(uri.pathSegments.last);
+      } else if (uri.scheme.isNotEmpty) {
+        raw = uri.scheme;
+      }
+    }
+    final sanitized = raw
+        .trim()
+        .replaceAll(RegExp(r'[<>:"/\\|?*\s]+'), '_')
+        .replaceAll(RegExp(r'^_+|_+$'), '');
+    return sanitized.isEmpty ? 'page' : sanitized;
   }
 
   static Directory? _findWorkspaceRoot() {
@@ -416,6 +460,7 @@ class ScrollBenchmarkRunner {
     required double devicePixelRatio,
     required double durationMs,
     required int scrollEventsSent,
+    required int legDurationMs,
     required double scrollableHeight,
     required double scrollStartY,
     required double scrollMidY,
@@ -493,14 +538,16 @@ class ScrollBenchmarkRunner {
     sb.writeln('| Metric | Value |');
     sb.writeln('| :--- | :--- |');
     sb.writeln('| **Duration** | `${f(durationMs / 1000.0)} s` (`${f(durationMs, 1)} ms`) |');
-    sb.writeln('| **Scroll Events Sent** | `$scrollEventsSent` (interval `${scrollTickInterval.inMilliseconds} ms`, delta `±$scrollDeltaPerTick`) |');
+    sb.writeln('| **Scroll Events Sent** | `$scrollEventsSent` (interval `${scrollTickInterval.inMilliseconds} ms`, delta `±$scrollDeltaPerTick`, bounce leg `$legDurationMs ms`) |');
     sb.writeln('| **Scroll Travel (Y)** | `${f(scrollStartY, 0)} → ${f(scrollMidY, 0)} → ${f(scrollEndY, 0)} px` (scrollable `${f(scrollableHeight, 0)} px`) |');
     sb.writeln('| **CEF Paint FPS** | **${f(paintFps)} fps** (`$paintCount` frames) |');
     sb.writeln('| **Flutter Consume FPS** | **${f(consumeFps)} fps** (`$consumeCount` frames) |');
     sb.writeln('| **Dropped / Overwritten Frames** | `$droppedFrames` (`${f(droppedPct, 1)}%`) |');
     sb.writeln('| **Flutter FrameTiming FPS** | **${f(flutterFps)} fps** (`$flutterFrameCount` frames) |');
     sb.writeln('| **Flutter Jank (> ${f(frameBudgetMs)} ms @ ${monitorRefreshHz}Hz)** | `$jankBudgetCount / $flutterFrameCount` (`${f(jankBudgetPct, 1)}%`) |');
-    sb.writeln('| **Flutter Jank (> 16.67 ms @ 60Hz)** | `$jank16Count / $flutterFrameCount` (`${f(jank16Pct, 1)}%`) |');
+    if (monitorRefreshHz != 60) {
+      sb.writeln('| **Flutter Jank (> 16.67 ms @ 60Hz)** | `$jank16Count / $flutterFrameCount` (`${f(jank16Pct, 1)}%`) |');
+    }
     sb.writeln('| **Process-Group CPU** | **${f(cpuPercent, 1)}%** (`${f(cpuCoresUsed)} / $cpuCores` cores across `$processCount` processes) |');
     sb.writeln('| **Process-Group Memory** | Working Set `${f(workingSetMb, 1)} MB` / Private Commit `${f(privateCommitMb, 1)} MB` |');
     sb.writeln();
