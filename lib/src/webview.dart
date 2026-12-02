@@ -378,7 +378,9 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
               child: FutureBuilder(
                 future: _controller._textureIdCompleter.future,
                 builder: (context, snapshot) {
-                  return snapshot.hasData ? Texture(textureId: snapshot.data!) : Container();
+                  return snapshot.hasData
+                      ? RepaintBoundary(child: Texture(textureId: snapshot.data!))
+                      : Container();
                 },
               ),
               builder: (context, value, child) {
