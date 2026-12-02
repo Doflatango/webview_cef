@@ -105,6 +105,7 @@ class WebViewController extends ChangeNotifier {
     _isInitialized = true;
 
     await _startCEF();
+    if (_isDisposed) return;
 
     try {
       _browserID = ++_id;
@@ -117,12 +118,17 @@ class WebViewController extends ChangeNotifier {
         'dpi': PlatformDispatcher.instance.implicitView?.devicePixelRatio,
       };
       final textureId = await _pluginChannel.invokeMethod<int>('createBrowser', createBrowserArgs) ?? 0;
-      _channelsReady = true;
+      if (_isDisposed) {
+        await _creatingCompleter.future;
+        await _broswerChannel.invokeMethod('dispose');
+        return;
+      }
       if (textureId != 0 && !_textureIdCompleter.isCompleted) {
         _textureIdCompleter.complete(textureId);
       }
       _eventChannel = EventChannel('webview_cef/$_browserID/events');
       _eventStreamSubscription = _eventChannel.receiveBroadcastStream().listen(_handleBrowserEvents);
+      _channelsReady = true;
 
       if (_allowShortcutZoom) {
         unawaited(_broswerChannel.invokeMethod('setAllowShortcutZoom', true));
@@ -139,7 +145,9 @@ class WebViewController extends ChangeNotifier {
         _creatingCompleter.completeError(e);
       }
     }
-    notifyListeners();
+    if (!_isDisposed) {
+      notifyListeners();
+    }
 
     return _creatingCompleter.future;
   }
@@ -152,7 +160,9 @@ class WebViewController extends ChangeNotifier {
     if (_channelsReady) {
       await _broswerChannel.invokeMethod<int>('deattachView');
     }
-    notifyListeners();
+    if (!_isDisposed) {
+      notifyListeners();
+    }
   }
 
   Future<void> attachView() async {
@@ -165,7 +175,9 @@ class WebViewController extends ChangeNotifier {
         _textureIdCompleter.complete(tid);
       }
     }
-    notifyListeners();
+    if (!_isDisposed) {
+      notifyListeners();
+    }
   }
 
   Future<void> invalidate() async {
@@ -224,7 +236,9 @@ class WebViewController extends ChangeNotifier {
         }
         return null;
       case 'onCefQuery':
-        onCefQuery?.call(request: call.arguments);
+        if (!_isDisposed) {
+          onCefQuery?.call(request: call.arguments);
+        }
         return null;
     }
 
@@ -232,6 +246,7 @@ class WebViewController extends ChangeNotifier {
   }
 
   void _handleBrowserEvents(dynamic event) {
+    if (_isDisposed) return;
     final m = event as Map<dynamic, dynamic>;
     switch (m['type']) {
       case _kEventURLChanged:
@@ -300,17 +315,14 @@ class WebViewController extends ChangeNotifier {
 
   @override
   Future<void> dispose() async {
-    if (_isInitialized) {
+    if (_isDisposed) return;
+    _isDisposed = true;
+    if (_channelsReady) {
       await _creatingCompleter.future;
+      await _broswerChannel.invokeMethod('dispose');
     }
-    if (!_isDisposed) {
-      _isDisposed = true;
-      if (_channelsReady) {
-        await _broswerChannel.invokeMethod('dispose');
-      }
-      await _eventStreamSubscription?.cancel();
-      _cursorType.dispose();
-    }
+    await _eventStreamSubscription?.cancel();
+    _cursorType.dispose();
     super.dispose();
   }
 
