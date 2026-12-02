@@ -1232,6 +1232,9 @@ bool WebviewHandler::StartDragging(CefRefPtr<CefBrowser> browser,
 void WebviewHandler::OnScrollOffsetChanged(CefRefPtr<CefBrowser> browser,
                                         double x,
                                         double y) {
+    if (!scroll_offset_tracking_enabled_.load(std::memory_order_relaxed)) {
+        return;
+    }
     EmitEvent(kEventScrollOffsetChanged, flutter::EncodableMap{
         {flutter::EncodableValue("x"), flutter::EncodableValue(x)},
         {flutter::EncodableValue("y"), flutter::EncodableValue(y)},
@@ -1525,6 +1528,13 @@ void WebviewHandler::HandleMethodCall(
             if (!*allow) {
                 this->cancelDragging();
             }
+        }
+        result->Success();
+        return;
+    }
+    if (method == "setScrollOffsetTrackingEnabled") {
+        if (const auto* enabled = std::get_if<bool>(method_call.arguments())) {
+            scroll_offset_tracking_enabled_.store(*enabled, std::memory_order_relaxed);
         }
         result->Success();
         return;

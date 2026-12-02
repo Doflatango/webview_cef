@@ -73,7 +73,17 @@ class WebViewController extends ChangeNotifier {
 
   TitleChangeCallback? onTitleChanged;
   UrlChangeCallback? onUrlChanged;
-  ScrollOffsetChangedCallback? onScrollOffsetChanged;
+
+  ScrollOffsetChangedCallback? _onScrollOffsetChanged;
+  ScrollOffsetChangedCallback? get onScrollOffsetChanged => _onScrollOffsetChanged;
+  set onScrollOffsetChanged(ScrollOffsetChangedCallback? callback) {
+    final wasEnabled = _onScrollOffsetChanged != null;
+    final isEnabled = callback != null;
+    _onScrollOffsetChanged = callback;
+    if (wasEnabled != isEnabled && _channelsReady && !_isDisposed) {
+      unawaited(_broswerChannel.invokeMethod('setScrollOffsetTrackingEnabled', isEnabled));
+    }
+  }
 
   /// Called when the overall page loading progress has changed.
   /// progress ranges from 0.0 to 1.0.
@@ -135,6 +145,9 @@ class WebViewController extends ChangeNotifier {
       }
       if (!_allowDragging) {
         unawaited(_broswerChannel.invokeMethod('setAllowDragging', false));
+      }
+      if (_onScrollOffsetChanged != null) {
+        unawaited(_broswerChannel.invokeMethod('setScrollOffsetTrackingEnabled', true));
       }
       if (_pendingNativeFocus) {
         _pendingNativeFocus = false;

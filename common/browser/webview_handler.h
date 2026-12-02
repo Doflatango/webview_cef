@@ -16,6 +16,7 @@
 #include <flutter/event_channel.h>
 #include <flutter/method_result.h>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -241,6 +242,7 @@ private:
     mutable std::mutex paint_mutex_;
     std::shared_ptr<TextureHandler> texture_handler_;
     bool use_gpu_shared_texture_ = false;
+    std::atomic<bool> scroll_offset_tracking_enabled_{false};
 
     std::chrono::steady_clock::time_point bench_wall_start_{};
     std::unordered_map<uint32_t, uint64_t> bench_proc_cpu_start_;
