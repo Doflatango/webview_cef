@@ -7,6 +7,7 @@ import 'dart:ui';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
 
 part 'cef_settings.dart';
@@ -44,6 +45,13 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
   Offset? _lastClickPosition;
   int _lastClickButton = -1;
   int _clickCount = 0;
+
+  // Per-frame scroll coalescing state.
+  Offset? _pendingScrollPos;
+  int _pendingScrollDx = 0;
+  int _pendingScrollDy = 0;
+  int _pendingScrollModifiers = 0;
+  int? _scrollFrameCallbackId;
 
   static const Duration _kDoubleClickInterval = Duration(milliseconds: 500);
   static const double _kDoubleClickMaxDistance = 4.0;
@@ -121,6 +129,7 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
     super.didUpdateWidget(oldWidget);
 
     if (_controller != oldWidget.controller) {
+      _clearPendingScroll();
       final hadFocus = _focusNode.hasFocus;
       _unbindController(oldWidget.controller);
       if (hadFocus) {
@@ -143,6 +152,7 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
 
   @override
   void dispose() {
+    _clearPendingScroll();
     detachTextInputClient();
     _unbindController(_controller);
     unawaited(_controller._unfocus());
@@ -201,6 +211,57 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
     final rounded = value.round();
     if (rounded != 0) return rounded;
     return value > 0 ? 1 : -1;
+  }
+
+  void _clearPendingScroll() {
+    if (_scrollFrameCallbackId != null) {
+      SchedulerBinding.instance.cancelFrameCallbackWithId(_scrollFrameCallbackId!);
+      _scrollFrameCallbackId = null;
+    }
+    _pendingScrollPos = null;
+    _pendingScrollDx = 0;
+    _pendingScrollDy = 0;
+    _pendingScrollModifiers = 0;
+  }
+
+  void _enqueueScrollDelta(Offset pos, int dx, int dy, {int modifiers = 0}) {
+    if (dx == 0 && dy == 0) return;
+
+    if ((_pendingScrollDx != 0 || _pendingScrollDy != 0) &&
+        modifiers != _pendingScrollModifiers) {
+      _flushPendingScroll();
+    }
+
+    _pendingScrollPos = pos;
+    _pendingScrollDx += dx;
+    _pendingScrollDy += dy;
+    _pendingScrollModifiers = modifiers;
+
+    if (_scrollFrameCallbackId == null) {
+      _scrollFrameCallbackId = SchedulerBinding.instance.scheduleFrameCallback((_) {
+        _scrollFrameCallbackId = null;
+        _flushPendingScroll();
+      });
+      SchedulerBinding.instance.scheduleFrame();
+    }
+  }
+
+  void _flushPendingScroll() {
+    if (_scrollFrameCallbackId != null) {
+      SchedulerBinding.instance.cancelFrameCallbackWithId(_scrollFrameCallbackId!);
+      _scrollFrameCallbackId = null;
+    }
+    final pos = _pendingScrollPos;
+    final dx = _pendingScrollDx;
+    final dy = _pendingScrollDy;
+    final modifiers = _pendingScrollModifiers;
+    _pendingScrollPos = null;
+    _pendingScrollDx = 0;
+    _pendingScrollDy = 0;
+    _pendingScrollModifiers = 0;
+
+    if (!mounted || pos == null || (dx == 0 && dy == 0)) return;
+    unawaited(_controller._setScrollDelta(pos, dx, dy, modifiers: modifiers));
   }
 
   @override
@@ -296,7 +357,7 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
                   dx = -dx;
                   dy = -dy;
                 }
-                _controller._setScrollDelta(
+                _enqueueScrollDelta(
                   signal.localPosition,
                   dx,
                   dy,
@@ -305,7 +366,7 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
               }
             },
             onPointerPanZoomUpdate: (event) {
-              _controller._setScrollDelta(
+              _enqueueScrollDelta(
                 event.localPosition,
                 _roundScrollDelta(event.panDelta.dx),
                 _roundScrollDelta(event.panDelta.dy),
