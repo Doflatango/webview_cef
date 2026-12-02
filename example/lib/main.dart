@@ -108,6 +108,7 @@ class _MyAppState extends State<MyApp> with SingleTickerProviderStateMixin {
             body: TabBarView(
               children: tabs.map((t) {
                 return ChangeNotifierProvider.value(
+                  key: ValueKey(t.id),
                   value: t,
                   builder: (context, child) {
                     return BrowserView(
@@ -226,6 +227,15 @@ class _BrowserViewState extends State<BrowserView> with AutomaticKeepAliveClient
     );
   }
 
+  void _bindUrlCallback(WebViewTabController tabController) {
+    tabController.webViewController.onUrlChanged = (url) {
+      tabController.currentUrl = url;
+      if (mounted) {
+        _textController.text = url;
+      }
+    };
+  }
+
   @override
   void initState() {
     super.initState();
@@ -233,29 +243,34 @@ class _BrowserViewState extends State<BrowserView> with AutomaticKeepAliveClient
   }
 
   @override
-  dispose() {
-    _controller.dispose();
+  void dispose() {
+    widget.webViewTabController.webViewController.onUrlChanged = null;
+    _textController.dispose();
     super.dispose();
   }
 
   @override
-  didUpdateWidget(covariant BrowserView oldWidget) {
+  void didUpdateWidget(covariant BrowserView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.webViewTabController != widget.webViewTabController) {
-      _controller.onTitleChanged = (s) => widget.webViewTabController.title = s;
+      oldWidget.webViewTabController.webViewController.onUrlChanged = null;
+      _textController.text = widget.webViewTabController.currentUrl;
+      _bindUrlCallback(widget.webViewTabController);
     }
   }
 
   // Platform messages are asynchronous, so we initialize in an async method.
   Future<void> initPlatformState() async {
-    _textController.text = 'https://flutter.dev';
-
-    _controller.onTitleChanged = (s) => widget.webViewTabController.title = s;
-    _controller.onUrlChanged = (url) => _textController.text = url;
+    _textController.text = widget.webViewTabController.currentUrl;
+    _bindUrlCallback(widget.webViewTabController);
 
     // await _controller.initialize();
     await _controller.ready;
-    await _controller.loadUrl(_textController.text);
+    if (!mounted) return;
+    if (!widget.webViewTabController.initialLoadDone) {
+      widget.webViewTabController.initialLoadDone = true;
+      await _controller.loadUrl(_textController.text);
+    }
     // If the widget was removed from the tree while the asynchronous platform
     // message was in flight, we want to discard the reply rather than calling
     // setState to update our non-existent appearance.

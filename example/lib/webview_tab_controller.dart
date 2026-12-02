@@ -22,8 +22,13 @@ class AppController extends ChangeNotifier {
   }
 
   closeTab(int id) {
-    _tabs.removeWhere((t) => t.id == id);
+    final index = _tabs.indexWhere((t) => t.id == id);
+    if (index == -1) return;
+    final removed = _tabs.removeAt(index);
     notifyListeners();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      removed.dispose();
+    });
   }
 }
 
@@ -31,16 +36,22 @@ class WebViewTabController extends ChangeNotifier {
   static int _id = 0;
 
   final int id;
+  bool _isDisposed = false;
+  bool initialLoadDone = false;
+  String currentUrl = 'https://flutter.dev';
+
   bool _hidden = false;
   bool get hidden => _hidden;
-  set hidden(v) {
+  set hidden(bool v) {
+    if (_isDisposed || _hidden == v) return;
     _hidden = v;
     notifyListeners();
   }
 
   String _title = '';
   String get title => _title;
-  set title(v) {
+  set title(String v) {
+    if (_isDisposed || _title == v) return;
     _title = v;
     notifyListeners();
   }
@@ -48,7 +59,20 @@ class WebViewTabController extends ChangeNotifier {
   WebViewTabController({
     bool hidden = false,
     required this.webViewController,
-  }) : id = ++_id, _hidden = hidden;
+  })  : id = ++_id,
+        _hidden = hidden {
+    webViewController.onTitleChanged = (s) => title = s;
+  }
 
   final WebViewController webViewController;
+
+  @override
+  void dispose() {
+    if (_isDisposed) return;
+    _isDisposed = true;
+    webViewController.onTitleChanged = null;
+    webViewController.onUrlChanged = null;
+    webViewController.dispose();
+    super.dispose();
+  }
 }
