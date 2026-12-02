@@ -88,11 +88,8 @@ class PixelBufferTextureHandler final : public TextureHandler {
 public:
     static std::shared_ptr<PixelBufferTextureHandler> Create() {
         auto handler = std::shared_ptr<PixelBufferTextureHandler>(new PixelBufferTextureHandler());
-        for (int i = 0; i < kSlotCount; ++i) {
-            handler->slots_[i].release_token = {handler.get(), i};
-            handler->slots_[i].flutter_buffer.release_context = &handler->slots_[i].release_token;
-            handler->slots_[i].flutter_buffer.release_callback = &PixelBufferTextureHandler::ReleaseSlotCallback;
-        }
+        handler->flutter_buffer_.release_context = handler.get();
+        handler->flutter_buffer_.release_callback = &PixelBufferTextureHandler::ReleasePixelBufferCallback;
 
         std::weak_ptr<PixelBufferTextureHandler> weak_self = handler;
         handler->texture_ = std::make_unique<flutter::TextureVariant>(
@@ -113,14 +110,15 @@ public:
 
     ~PixelBufferTextureHandler() override {
         DisableBenchmark();
-        std::lock_guard<std::mutex> lock(state_mutex_);
+        std::lock_guard<std::mutex> lock(buffer_mutex_);
         disposed_ = true;
-        ready_index_ = -1;
+        valid_ = false;
+        pixels_.clear();
         texture_.reset();
     }
 
     int64_t texture_id() const override {
-        std::lock_guard<std::mutex> lock(state_mutex_);
+        std::lock_guard<std::mutex> lock(buffer_mutex_);
         return texture_id_;
     }
 
@@ -140,15 +138,14 @@ public:
         const bool bench = IsBenchmarkActive();
         std::chrono::steady_clock::time_point t0{};
         std::chrono::steady_clock::time_point t1{};
+        std::chrono::steady_clock::time_point t2{};
         if (bench) {
             t0 = std::chrono::steady_clock::now();
         }
 
-        int write_index = -1;
-        bool full_copy = false;
-        std::vector<CefRect> to_update;
+        int64_t tid = -1;
         {
-            std::lock_guard<std::mutex> lock(state_mutex_);
+            std::lock_guard<std::mutex> lock(buffer_mutex_);
             if (bench) {
                 t1 = std::chrono::steady_clock::now();
             }
@@ -156,113 +153,73 @@ public:
                 return;
             }
 
-            // Pick a free slot that is neither ready_index_ nor currently held by Flutter.
-            for (int i = 0; i < kSlotCount; ++i) {
-                if (i != ready_index_ && slots_[i].in_use_count == 0) {
-                    write_index = i;
-                    break;
-                }
-            }
-
-            if (write_index < 0) {
-                // Defensive fallback if Flutter unexpectedly holds 2+ slots simultaneously:
-                // accumulate dirty rects into all slots and drop this frame.
-                for (int i = 0; i < kSlotCount; ++i) {
-                    RecordDirtyRectsLocked(slots_[i], dirty_rects, width, height);
-                }
-                return;
-            }
-
-            // Accumulate current dirty rects into the other two slots.
-            for (int i = 0; i < kSlotCount; ++i) {
-                if (i != write_index) {
-                    RecordDirtyRectsLocked(slots_[i], dirty_rects, width, height);
-                }
-            }
-
-            Slot& target = slots_[write_index];
-            full_copy = target.needs_full_copy ||
-                        !target.valid ||
-                        target.width != width ||
-                        target.height != height ||
-                        dirty_rects.empty();
-            if (!full_copy) {
-                to_update.swap(target.pending_dirty_rects);
-                to_update.insert(to_update.end(), dirty_rects.begin(), dirty_rects.end());
-            } else {
-                target.pending_dirty_rects.clear();
-            }
-        }
-
-        // Lock-free pixel conversion on exclusively owned slot `write_index`.
-        Slot& slot = slots_[write_index];
-        const size_t required_size = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
-        if (slot.pixels.size() != required_size) {
-            slot.pixels.resize(required_size);
-            full_copy = true;
-        }
-        slot.width = width;
-        slot.height = height;
-
-        std::vector<CefRect> clipped_rects;
-        if (!full_copy) {
-            clipped_rects.reserve(to_update.size());
-            int64_t dirty_area = 0;
-            for (const auto& r : to_update) {
-                const int x0 = std::max(0, r.x);
-                const int y0 = std::max(0, r.y);
-                const int x1 = std::min(width, r.x + r.width);
-                const int y1 = std::min(height, r.y + r.height);
-                if (x1 > x0 && y1 > y0) {
-                    const int rw = x1 - x0;
-                    const int rh = y1 - y0;
-                    clipped_rects.emplace_back(x0, y0, rw, rh);
-                    dirty_area += static_cast<int64_t>(rw) * static_cast<int64_t>(rh);
-                }
-            }
-
-            const int64_t total_area = static_cast<int64_t>(width) * static_cast<int64_t>(height);
-            if (clipped_rects.size() > kMaxDirtyRects || dirty_area > total_area / 2) {
+            const size_t required_size = static_cast<size_t>(width) * static_cast<size_t>(height) * 4;
+            bool full_copy = !valid_ ||
+                             width_ != width ||
+                             height_ != height ||
+                             pixels_.size() != required_size ||
+                             dirty_rects.empty();
+            if (pixels_.size() != required_size) {
+                pixels_.resize(required_size);
                 full_copy = true;
             }
-        }
+            width_ = width;
+            height_ = height;
 
-        const auto* src_bytes = static_cast<const uint8_t*>(buffer);
-        uint8_t* dst_bytes = slot.pixels.data();
-        if (full_copy) {
-            ConvertBgraToRgbaRow(dst_bytes, src_bytes, static_cast<size_t>(width) * static_cast<size_t>(height));
-        } else if (!clipped_rects.empty()) {
-            const size_t stride = static_cast<size_t>(width) * 4;
-            for (const auto& r : clipped_rects) {
-                const size_t x_offset = static_cast<size_t>(r.x) * 4;
-                const size_t row_pixels = static_cast<size_t>(r.width);
-                for (int y = r.y; y < r.y + r.height; ++y) {
-                    const size_t offset = static_cast<size_t>(y) * stride + x_offset;
-                    ConvertBgraToRgbaRow(dst_bytes + offset, src_bytes + offset, row_pixels);
+            std::vector<CefRect> clipped_rects;
+            if (!full_copy) {
+                clipped_rects.reserve(dirty_rects.size());
+                int64_t dirty_area = 0;
+                for (const auto& r : dirty_rects) {
+                    const int x0 = std::max(0, r.x);
+                    const int y0 = std::max(0, r.y);
+                    const int x1 = std::min(width, r.x + r.width);
+                    const int y1 = std::min(height, r.y + r.height);
+                    if (x1 > x0 && y1 > y0) {
+                        const int rw = x1 - x0;
+                        const int rh = y1 - y0;
+                        clipped_rects.emplace_back(x0, y0, rw, rh);
+                        dirty_area += static_cast<int64_t>(rw) * static_cast<int64_t>(rh);
+                    }
+                }
+
+                const int64_t total_area = static_cast<int64_t>(width) * static_cast<int64_t>(height);
+                if (clipped_rects.size() > kMaxDirtyRects || dirty_area > total_area / 2) {
+                    full_copy = true;
                 }
             }
-        }
 
-        slot.flutter_buffer.buffer = slot.pixels.data();
-        slot.flutter_buffer.width = static_cast<size_t>(width);
-        slot.flutter_buffer.height = static_cast<size_t>(height);
-        slot.valid = true;
-        slot.needs_full_copy = false;
+            const auto* src_bytes = static_cast<const uint8_t*>(buffer);
+            uint8_t* dst_bytes = pixels_.data();
+            if (full_copy) {
+                ConvertBgraToRgbaRow(dst_bytes, src_bytes, static_cast<size_t>(width) * static_cast<size_t>(height));
+            } else if (!clipped_rects.empty()) {
+                const size_t stride = static_cast<size_t>(width) * 4;
+                for (const auto& r : clipped_rects) {
+                    const size_t x_offset = static_cast<size_t>(r.x) * 4;
+                    const size_t row_pixels = static_cast<size_t>(r.width);
+                    for (int y = r.y; y < r.y + r.height; ++y) {
+                        const size_t offset = static_cast<size_t>(y) * stride + x_offset;
+                        ConvertBgraToRgbaRow(dst_bytes + offset, src_bytes + offset, row_pixels);
+                    }
+                }
+            }
 
-        int64_t tid = -1;
-        {
-            std::lock_guard<std::mutex> lock(state_mutex_);
-            if (!disposed_ && texture_id_ >= 0) {
-                ready_index_ = write_index;
-                tid = texture_id_;
+            flutter_buffer_.buffer = pixels_.data();
+            flutter_buffer_.width = static_cast<size_t>(width);
+            flutter_buffer_.height = static_cast<size_t>(height);
+            valid_ = true;
+            tid = texture_id_;
+            if (bench) {
+                t2 = std::chrono::steady_clock::now();
             }
         }
 
         if (bench) {
-            RecordPaintBenchmark(width, height, t0, t1, std::chrono::steady_clock::now());
+            RecordPaintBenchmark(width, height, t0, t1, t2);
         }
 
-        // Notify Flutter outside of state_mutex_.
+        // Notify Flutter outside of buffer_mutex_.
         if (tid >= 0) {
             if (auto* registrar = TextureHandler::texture_registrar()) {
                 registrar->MarkTextureFrameAvailable(tid);
@@ -274,7 +231,7 @@ public:
         DisableBenchmark();
         int64_t id_to_unregister = -1;
         {
-            std::lock_guard<std::mutex> lock(state_mutex_);
+            std::lock_guard<std::mutex> lock(buffer_mutex_);
             if (disposed_) {
                 return;
             }
@@ -287,7 +244,7 @@ public:
             if (auto* registrar = TextureHandler::texture_registrar()) {
                 // Keep this handler alive until Flutter finishes unregistering
                 // the texture on the raster thread so CopyPixelBuffer /
-                // ReleaseSlotCallback can never access freed memory.
+                // ReleasePixelBufferCallback can never access freed memory.
                 auto self = shared_from_this();
                 registrar->UnregisterTexture(
                     id_to_unregister,
@@ -299,103 +256,54 @@ public:
     }
 
 private:
-    static constexpr int kSlotCount = 3;
     static constexpr size_t kMaxDirtyRects = 16;
-    static constexpr size_t kMaxPendingDirtyRects = 32;
-
-    struct SlotReleaseToken {
-        PixelBufferTextureHandler* owner = nullptr;
-        int slot_index = -1;
-    };
-
-    struct Slot {
-        std::vector<uint8_t> pixels;
-        int32_t width = 0;
-        int32_t height = 0;
-        bool valid = false;
-        bool needs_full_copy = true;
-        int in_use_count = 0;
-        std::chrono::steady_clock::time_point consume_start{};
-        bool has_consume_start = false;
-        std::vector<CefRect> pending_dirty_rects;
-        FlutterDesktopPixelBuffer flutter_buffer{};
-        SlotReleaseToken release_token{};
-    };
 
     PixelBufferTextureHandler() = default;
 
-    static void RecordDirtyRectsLocked(Slot& slot,
-                                       const CefRenderHandler::RectList& dirty_rects,
-                                       int32_t width,
-                                       int32_t height) {
-        if (slot.needs_full_copy) {
-            return;
-        }
-        if (!slot.valid || slot.width != width || slot.height != height || dirty_rects.empty()) {
-            slot.needs_full_copy = true;
-            slot.pending_dirty_rects.clear();
-            return;
-        }
-        if (slot.pending_dirty_rects.size() + dirty_rects.size() > kMaxPendingDirtyRects) {
-            slot.needs_full_copy = true;
-            slot.pending_dirty_rects.clear();
-            return;
-        }
-        slot.pending_dirty_rects.insert(
-            slot.pending_dirty_rects.end(),
-            dirty_rects.begin(),
-            dirty_rects.end());
-    }
-
     const FlutterDesktopPixelBuffer* CopyPixelBuffer(size_t /*width*/, size_t /*height*/) {
-        std::lock_guard<std::mutex> lock(state_mutex_);
-        if (disposed_ || ready_index_ < 0 || !slots_[ready_index_].valid) {
+        buffer_mutex_.lock();
+        if (disposed_ || !valid_ || pixels_.empty()) {
+            buffer_mutex_.unlock();
             return nullptr;
         }
-        Slot& slot = slots_[ready_index_];
-        slot.in_use_count++;
         if (IsBenchmarkActive()) {
-            slot.consume_start = std::chrono::steady_clock::now();
-            slot.has_consume_start = true;
+            consume_start_ = std::chrono::steady_clock::now();
+            has_consume_start_ = true;
         } else {
-            slot.has_consume_start = false;
+            has_consume_start_ = false;
         }
-        return &slot.flutter_buffer;
+        // Unlocked in ReleasePixelBufferCallback after upload.
+        return &flutter_buffer_;
     }
 
-    static void ReleaseSlotCallback(void* opaque) {
-        auto* token = static_cast<SlotReleaseToken*>(opaque);
-        if (!token || !token->owner) {
+    static void ReleasePixelBufferCallback(void* opaque) {
+        auto* owner = static_cast<PixelBufferTextureHandler*>(opaque);
+        if (!owner) {
             return;
         }
-        auto* owner = token->owner;
-        const int idx = token->slot_index;
 
-        bool record = false;
-        std::chrono::steady_clock::time_point start{};
-        {
-            std::lock_guard<std::mutex> lock(owner->state_mutex_);
-            if (idx >= 0 && idx < kSlotCount) {
-                Slot& slot = owner->slots_[idx];
-                if (slot.in_use_count > 0) {
-                    slot.in_use_count--;
-                }
-                record = slot.has_consume_start;
-                start = slot.consume_start;
-                slot.has_consume_start = false;
-            }
-        }
+        const bool record = owner->has_consume_start_;
+        const auto start = owner->consume_start_;
+        owner->has_consume_start_ = false;
+
+        // Unlock buffer_mutex_ immediately before taking benchmark_mutex_.
+        owner->buffer_mutex_.unlock();
 
         if (record && owner->IsBenchmarkActive()) {
             owner->RecordConsumeBenchmark(start, std::chrono::steady_clock::now());
         }
     }
 
-    mutable std::mutex state_mutex_;
-    Slot slots_[kSlotCount];
-    int ready_index_ = -1;
+    mutable std::mutex buffer_mutex_;
+    std::vector<uint8_t> pixels_;
+    int32_t width_ = 0;
+    int32_t height_ = 0;
+    bool valid_ = false;
     bool disposed_ = false;
     int64_t texture_id_ = -1;
+    std::chrono::steady_clock::time_point consume_start_{};
+    bool has_consume_start_ = false;
+    FlutterDesktopPixelBuffer flutter_buffer_{};
     std::unique_ptr<flutter::TextureVariant> texture_;
 };
 
