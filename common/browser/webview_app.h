@@ -38,6 +38,11 @@ public:
                                        const CefString& process_type,
                                        CefRefPtr<CefCommandLine> command_line) override {
                                             // command_line->AppendSwitch("disable-web-security");
+                                            if (process_type.empty()) {
+                                                // Prevent Chromium's ExternalRegistryLoader from scanning
+                                                // host-installed Chrome extensions in the Windows registry.
+                                                command_line->AppendSwitch("disable-extensions");
+                                            }
                                             if (!IsGpuAccelerationActive()) {
                                                 command_line->AppendSwitch("disable-gpu");
                                                 command_line->AppendSwitch("disable-gpu-compositing");
