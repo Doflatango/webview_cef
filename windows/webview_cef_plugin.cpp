@@ -17,6 +17,7 @@
 
 #include "browser/webview_app.h"
 #include "browser/webview_handler.h"
+#include "d3d11_texture_handler.h"
 #include "texture_handler.h"
 
 #define ColorUNDERLINE \
@@ -247,6 +248,26 @@ void GetImeUnderlines(HIMC himc,
 	}
 }
 
+int QueryMonitorRefreshRate(HWND hwnd) {
+    HMONITOR monitor = ::MonitorFromWindow(
+        hwnd ? hwnd : ::GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!::GetMonitorInfoW(monitor, &mi)) {
+        return 60;
+    }
+    DEVMODEW dm = {};
+    dm.dmSize = sizeof(dm);
+    if (!::EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
+        return 60;
+    }
+    const int hz = static_cast<int>(dm.dmDisplayFrequency);
+    if (hz < 30) {
+        return 60;
+    }
+    return std::clamp(hz, 30, 144);
+}
+
 }  // namespace
 
 	bool init = false;
@@ -433,11 +454,24 @@ void GetImeUnderlines(HIMC himc,
 		}
 	}
 
+	void WebviewCefPlugin::UpdateDisplayRefreshRate(HWND hwnd) {
+		if (!app || !app->IsGpuAccelerationActive()) {
+			return;
+		}
+		const int new_fps = QueryMonitorRefreshRate(hwnd);
+		if (new_fps != current_refresh_rate_) {
+			current_refresh_rate_ = new_fps;
+			WebviewHandler::NotifyDisplayRefreshRateChanged(new_fps);
+		}
+	}
+
 	std::optional<LRESULT> WebviewCefPlugin::HandleTopLevelWindowProc(
 		HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
 		if (message == WM_ACTIVATE) {
 			bool active = (LOWORD(wparam) != WA_INACTIVE);
 			WebviewHandler::NotifyHostWindowActiveChanged(active);
+		} else if (message == WM_DISPLAYCHANGE || message == WM_WINDOWPOSCHANGED) {
+			UpdateDisplayRefreshRate(flutter_view_hwnd_ ? flutter_view_hwnd_ : hwnd);
 		}
 		return std::nullopt;
 	}
@@ -751,6 +785,18 @@ void GetImeUnderlines(HIMC himc,
 		if (method_call.method_name().compare("startCEF") == 0) {
 			if (!init) {
 				auto cefSettings = GetCefSettings(method_call);
+				bool enable_gpu = true;
+				if (const auto* map = std::get_if<flutter::EncodableMap>(method_call.arguments())) {
+					enable_gpu = GetOptionalValue<bool>(*map, "enableGpuAcceleration").value_or(true);
+				}
+				const bool gpu_active = enable_gpu && D3D11SharedDevice::IsAvailable();
+				if (app) {
+					app->SetGpuAccelerationActive(gpu_active);
+					app->SetHostHwnd(flutter_view_hwnd_);
+				}
+				if (gpu_active) {
+					current_refresh_rate_ = QueryMonitorRefreshRate(flutter_view_hwnd_);
+				}
 				std::thread([cefSettings]() {
 					startCEF(cefSettings);
 				}).detach();
@@ -773,6 +819,7 @@ void GetImeUnderlines(HIMC himc,
 			const auto headless = GetOptionalValue<bool>(*map, "headless").value_or(false);
 			const auto dpi = GetOptionalValue<double>(*map, "dpi").value_or(1);
 			CefRefPtr<WebviewHandler> handler = new WebviewHandler(messenger, *browser_id, static_cast<float>(dpi));
+			handler->SetUseGpuSharedTexture(app && app->IsGpuAccelerationActive());
 			app->CreateBrowser(handler);
 			if (headless) {
 				result->Success();

@@ -7,13 +7,28 @@
 #pragma once
 
 #include "include/cef_app.h"
+#include <atomic>
 #include <functional>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include "webview_handler.h"
 
 // Implement application-level callbacks for the browser process.
 class WebviewApp : public CefApp, public CefBrowserProcessHandler {
 public:
     WebviewApp(std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> plugin_channel);
+
+    void SetGpuAccelerationActive(bool active) {
+        gpu_acceleration_active_.store(active, std::memory_order_release);
+    }
+    bool IsGpuAccelerationActive() const {
+        return gpu_acceleration_active_.load(std::memory_order_acquire);
+    }
+#ifdef _WIN32
+    void SetHostHwnd(HWND hwnd) { host_hwnd_ = hwnd; }
+    HWND HostHwnd() const { return host_hwnd_; }
+#endif
 
     // CefApp methods:
     CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override {
@@ -23,8 +38,10 @@ public:
                                        const CefString& process_type,
                                        CefRefPtr<CefCommandLine> command_line) override {
                                             // command_line->AppendSwitch("disable-web-security");
-                                            command_line->AppendSwitch("disable-gpu");
-                                            command_line->AppendSwitch("disable-gpu-compositing");
+                                            if (!IsGpuAccelerationActive()) {
+                                                command_line->AppendSwitch("disable-gpu");
+                                                command_line->AppendSwitch("disable-gpu-compositing");
+                                            }
                                             #ifdef __APPLE__
                                                 command_line->AppendSwitch("use-mock-keychain");
                                                 command_line->AppendSwitch("single-process");
@@ -39,6 +56,10 @@ public:
 
 private:
     std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> plugin_channel_;
+    std::atomic<bool> gpu_acceleration_active_{false};
+#ifdef _WIN32
+    HWND host_hwnd_ = nullptr;
+#endif
     // Include the default reference counting implementation.
     IMPLEMENT_REFCOUNTING(WebviewApp);
     DISALLOW_COPY_AND_ASSIGN(WebviewApp);

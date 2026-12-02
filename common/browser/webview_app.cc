@@ -5,6 +5,7 @@
 #include "webview_app.h"
 #include "webview_handler.h"
 
+#include <algorithm>
 #include <string>
 
 #include "include/cef_browser.h"
@@ -90,16 +91,55 @@ void WebviewApp::OnContextInitialized() {
     });
 }
 
+#ifdef _WIN32
+int QueryMonitorRefreshRate(HWND hwnd) {
+    HMONITOR monitor = ::MonitorFromWindow(
+        hwnd ? hwnd : ::GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (!::GetMonitorInfoW(monitor, &mi)) {
+        return 60;
+    }
+    DEVMODEW dm = {};
+    dm.dmSize = sizeof(dm);
+    if (!::EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
+        return 60;
+    }
+    const int hz = static_cast<int>(dm.dmDisplayFrequency);
+    if (hz < 30) {
+        return 60;
+    }
+    return std::clamp(hz, 30, 144);
+}
+#endif
+
 void WebviewApp::CreateBrowser(CefRefPtr<WebviewHandler> handler) {
-    WebviewHandler::PostToCefUiThread([handler]() {
+    const bool use_gpu = IsGpuAccelerationActive();
+#ifdef _WIN32
+    HWND host_hwnd = host_hwnd_;
+    const int frame_rate = use_gpu ? QueryMonitorRefreshRate(host_hwnd) : 60;
+#else
+    const int frame_rate = 60;
+#endif
+    WebviewHandler::PostToCefUiThread([handler, use_gpu, frame_rate
+#ifdef _WIN32
+                                       , host_hwnd
+#endif
+    ]() {
         // Specify CEF browser settings here.
         CefBrowserSettings browser_settings;
-        browser_settings.windowless_frame_rate = 60;
+        browser_settings.windowless_frame_rate = frame_rate;
 
         std::string url = "about:blank";
 
         CefWindowInfo window_info;
+#ifdef _WIN32
+        window_info.SetAsWindowless(host_hwnd);
+        window_info.shared_texture_enabled = use_gpu;
+#else
+        (void)use_gpu;
         window_info.SetAsWindowless(nullptr);
+#endif
         CefBrowserHost::CreateBrowser(window_info, handler, url, browser_settings,
                                       nullptr, nullptr);
     });

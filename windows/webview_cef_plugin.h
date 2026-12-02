@@ -65,6 +65,7 @@ private:
     void PostPlatformTask(std::function<void()> task);
     void DrainPlatformTasks();
     void CleanupWindowHooks();
+    void UpdateDisplayRefreshRate(HWND hwnd);
 
     // Called when a method is called on this plugin's channel from Dart.
     void HandleMethodCall(
@@ -74,6 +75,7 @@ private:
     flutter::PluginRegistrarWindows* registrar_ = nullptr;
     HWND flutter_view_hwnd_ = nullptr;
     int top_level_delegate_id_ = -1;
+    int current_refresh_rate_ = 0;
     bool subclass_installed_ = false;
     bool ime_composing_ = false;
     bool canceling_ime_ = false;

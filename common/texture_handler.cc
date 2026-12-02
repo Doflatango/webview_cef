@@ -1,5 +1,9 @@
 #include "texture_handler.h"
 
+#ifdef _WIN32
+#include "../windows/d3d11_texture_handler.h"
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -407,7 +411,16 @@ flutter::TextureRegistrar* TextureHandler::texture_registrar() {
     return TextureHandler::texture_registrar_;
 }
 
-std::shared_ptr<TextureHandler> TextureHandler::Create(bool /*prefer_gpu*/) {
+std::shared_ptr<TextureHandler> TextureHandler::Create(bool prefer_gpu) {
+#ifdef _WIN32
+    if (prefer_gpu) {
+        if (auto gpu_handler = CreateD3D11GpuTextureHandler()) {
+            return gpu_handler;
+        }
+    }
+#else
+    (void)prefer_gpu;
+#endif
     return PixelBufferTextureHandler::Create();
 }
 

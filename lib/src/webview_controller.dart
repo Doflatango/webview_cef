@@ -27,6 +27,7 @@ _startCEF() async {
     _pluginChannel.invokeMethod('startCEF', {
       'cachePath': GlobalCefSettings.cachePath,
       'rootCachePath': GlobalCefSettings.rootCachePath,
+      'enableGpuAcceleration': GlobalCefSettings.enableGpuAcceleration,
     });
   }
 

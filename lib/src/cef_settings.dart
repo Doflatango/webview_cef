@@ -28,4 +28,9 @@ class CefSettings {
   /// result in the sandbox blocking read/write access to the [cachePath]
   /// directory.
   String? rootCachePath;
+
+  /// Enables D3D11 shared texture GPU acceleration on Windows OSR when supported.
+  /// Set to `false` before initializing any [WebViewController] to force the CPU
+  /// pixel-buffer fallback path.
+  bool enableGpuAcceleration = true;
 }

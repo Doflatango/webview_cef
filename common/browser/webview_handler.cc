@@ -49,6 +49,9 @@ std::mutex g_global_cb_mutex;
 std::function<void(WebviewHandler*)> g_ime_position_callback = nullptr;
 std::function<void(WebviewHandler*)> g_focus_lost_callback = nullptr;
 
+// Accessed strictly on the CEF UI thread (OnAfterCreated, DoClose, NotifyDisplayRefreshRateChanged).
+std::vector<CefRefPtr<WebviewHandler>> g_active_handlers;
+
 constexpr uint32_t kColorUnderline = 0xFF000000;
 constexpr uint32_t kColorBgColor = 0x00000000;
 
@@ -457,6 +460,22 @@ void WebviewHandler::NotifyHostWindowActiveChanged(bool active) {
 }
 
 // static
+void WebviewHandler::NotifyDisplayRefreshRateChanged(int fps) {
+    const int clamped_fps = std::clamp(fps, 30, 144);
+    PostToCefUiThread([clamped_fps]() {
+        for (const auto& handler : g_active_handlers) {
+            if (!handler || !handler->IsUsingGpuSharedTexture()) {
+                continue;
+            }
+            auto browser = handler->GetBrowser();
+            if (browser && browser->GetHost()) {
+                browser->GetHost()->SetWindowlessFrameRate(clamped_fps);
+            }
+        }
+    });
+}
+
+// static
 void WebviewHandler::SetGlobalImePositionCallback(std::function<void(WebviewHandler*)> cb) {
     std::lock_guard<std::mutex> lock(g_global_cb_mutex);
     g_ime_position_callback = std::move(cb);
@@ -773,6 +792,10 @@ void WebviewHandler::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
         browser->GetHost()->SetFocus(true);
     }
 
+    if (std::find(g_active_handlers.begin(), g_active_handlers.end(), this) == g_active_handlers.end()) {
+        g_active_handlers.emplace_back(this);
+    }
+
     InvokeBrowserMethod("onBrowserCreated", nullptr);
 
     // Create the browser-side router for query handling.
@@ -787,6 +810,16 @@ void WebviewHandler::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
     this->message_router_->AddHandler(message_handler_.get(), false);
 }
 
+void WebviewHandler::SetUseGpuSharedTexture(bool enabled) {
+    std::lock_guard<std::mutex> lock(paint_mutex_);
+    use_gpu_shared_texture_ = enabled;
+}
+
+bool WebviewHandler::IsUsingGpuSharedTexture() const {
+    std::lock_guard<std::mutex> lock(paint_mutex_);
+    return use_gpu_shared_texture_;
+}
+
 // Returns texture_id
 int64_t WebviewHandler::AttachView() {
     int64_t tid = -1;
@@ -794,7 +827,7 @@ int64_t WebviewHandler::AttachView() {
     {
         std::lock_guard<std::mutex> lock(paint_mutex_);
         if (!texture_handler_) {
-            texture_handler_ = TextureHandler::Create(/*prefer_gpu=*/false);
+            texture_handler_ = TextureHandler::Create(use_gpu_shared_texture_);
             created = true;
         }
         tid = texture_handler_->texture_id();
@@ -957,6 +990,10 @@ bool WebviewHandler::DoClose(CefRefPtr<CefBrowser> browser) {
     }
 
     this->Unfocus();
+
+    g_active_handlers.erase(
+        std::remove(g_active_handlers.begin(), g_active_handlers.end(), this),
+        g_active_handlers.end());
 
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
@@ -1431,6 +1468,26 @@ void WebviewHandler::OnPaint(CefRefPtr<CefBrowser> browser, CefRenderHandler::Pa
     }
     if (texture) {
         texture->OnPaint(type, dirtyRects, buffer, w, h);
+    }
+}
+
+void WebviewHandler::OnAcceleratedPaint(CefRefPtr<CefBrowser> browser,
+                                        CefRenderHandler::PaintElementType type,
+                                        const CefRenderHandler::RectList& dirtyRects,
+                                        const CefAcceleratedPaintInfo& info) {
+    CEF_REQUIRE_UI_THREAD();
+
+    if (type != PET_VIEW) {
+        return;
+    }
+
+    std::shared_ptr<TextureHandler> texture;
+    {
+        std::lock_guard<std::mutex> lock(paint_mutex_);
+        texture = texture_handler_;
+    }
+    if (texture) {
+        texture->OnAcceleratedPaint(type, dirtyRects, info);
     }
 }
 

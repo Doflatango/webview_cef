@@ -23,6 +23,8 @@ set(PLUGIN_NAME "webview_cef_plugin")
 list(APPEND PLUGIN_SOURCES
   "webview_cef_plugin.cpp"
   "webview_cef_plugin.h"
+  "d3d11_texture_handler.cc"
+  "d3d11_texture_handler.h"
   "${CMAKE_CURRENT_LIST_DIR}/../common/texture_handler.cc"
   "${CMAKE_CURRENT_LIST_DIR}/../common/texture_handler.h"
   "${CMAKE_CURRENT_LIST_DIR}/../common/message.h"
@@ -75,7 +77,7 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/third/cef)
 include_directories(${CMAKE_CURRENT_SOURCE_DIR}/../common)
 
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin
-imm32 comctl32
+imm32 comctl32 d3d11 dxgi
 debug ${CMAKE_CURRENT_SOURCE_DIR}/cefbins/debug/libcef.lib
 debug ${CMAKE_CURRENT_SOURCE_DIR}/cefbins/debug/libcef_dll_wrapper.lib
 optimized ${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/libcef.lib
@@ -91,18 +93,21 @@ set(webview_cef_bundled_libraries
     "${CMAKE_CURRENT_SOURCE_DIR}/cefbins/resources/chrome_100_percent.pak"
     "${CMAKE_CURRENT_SOURCE_DIR}/cefbins/resources/chrome_200_percent.pak"
     $<$<CONFIG:Debug>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/debug/bin/chrome_elf.dll>
+    $<$<CONFIG:Debug>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/debug/bin/d3dcompiler_47.dll>
     $<$<CONFIG:Debug>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/debug/bin/libcef.dll>
     $<$<CONFIG:Debug>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/debug/bin/v8_context_snapshot.bin>
     $<$<CONFIG:Debug>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/debug/bin/vk_swiftshader.dll>
     $<$<CONFIG:Debug>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/debug/bin/vk_swiftshader_icd.json>
     $<$<CONFIG:Debug>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/debug/bin/vulkan-1.dll>
     $<$<CONFIG:Release>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/bin/chrome_elf.dll>
+    $<$<CONFIG:Release>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/bin/d3dcompiler_47.dll>
     $<$<CONFIG:Release>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/bin/libcef.dll>
     $<$<CONFIG:Release>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/bin/v8_context_snapshot.bin>
     $<$<CONFIG:Release>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/bin/vk_swiftshader.dll>
     $<$<CONFIG:Release>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/bin/vk_swiftshader_icd.json>
     $<$<CONFIG:Release>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/bin/vulkan-1.dll>
     $<$<CONFIG:Profile>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/bin/chrome_elf.dll>
+    $<$<CONFIG:Profile>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/bin/d3dcompiler_47.dll>
     $<$<CONFIG:Profile>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/bin/libcef.dll>
     $<$<CONFIG:Profile>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/bin/v8_context_snapshot.bin>
     $<$<CONFIG:Profile>:${CMAKE_CURRENT_SOURCE_DIR}/cefbins/release/bin/vk_swiftshader.dll>

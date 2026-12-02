@@ -130,6 +130,10 @@ public:
     // CefRenderHandler methods:
     virtual void GetViewRect(CefRefPtr<CefBrowser> browser, CefRect& rect) override;
     virtual void OnPaint(CefRefPtr<CefBrowser> browser, PaintElementType type, const RectList& dirtyRects, const void* buffer, int width, int height) override;
+    virtual void OnAcceleratedPaint(CefRefPtr<CefBrowser> browser,
+                                    PaintElementType type,
+                                    const RectList& dirtyRects,
+                                    const CefAcceleratedPaintInfo& info) override;
     virtual bool GetScreenInfo(CefRefPtr<CefBrowser> browser, CefScreenInfo& screen_info) override;
     virtual bool StartDragging(CefRefPtr<CefBrowser> browser,
                                CefRefPtr<CefDragData> drag_data,
@@ -195,6 +199,8 @@ public:
     int64_t AttachView();
     void DeattachView();
     void Invalidate();
+    void SetUseGpuSharedTexture(bool enabled);
+    bool IsUsingGpuSharedTexture() const;
 
     void StartRenderBenchmark();
     flutter::EncodableMap StopRenderBenchmark();
@@ -213,6 +219,7 @@ public:
     static CefRefPtr<WebviewHandler> CurrentFocusedHandler();
     static CefRefPtr<CefBrowser> CurrentFocusedBrowser();
     static void NotifyHostWindowActiveChanged(bool active);
+    static void NotifyDisplayRefreshRateChanged(int fps);
     static void SetGlobalImePositionCallback(std::function<void(WebviewHandler*)> cb);
     static void SetGlobalFocusLostCallback(std::function<void(WebviewHandler*)> cb);
 
@@ -233,6 +240,7 @@ private:
 
     mutable std::mutex paint_mutex_;
     std::shared_ptr<TextureHandler> texture_handler_;
+    bool use_gpu_shared_texture_ = false;
 
     std::chrono::steady_clock::time_point bench_wall_start_{};
     std::unordered_map<uint32_t, uint64_t> bench_proc_cpu_start_;
