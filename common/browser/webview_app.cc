@@ -115,13 +115,14 @@ int QueryMonitorRefreshRate(HWND hwnd) {
 
 void WebviewApp::CreateBrowser(CefRefPtr<WebviewHandler> handler) {
     const bool use_gpu = IsGpuAccelerationActive();
+    const cef_color_t background_color = BackgroundColor();
 #ifdef _WIN32
     HWND host_hwnd = host_hwnd_;
     const int frame_rate = use_gpu ? QueryMonitorRefreshRate(host_hwnd) : 60;
 #else
     const int frame_rate = 60;
 #endif
-    WebviewHandler::PostToCefUiThread([handler, use_gpu, frame_rate
+    WebviewHandler::PostToCefUiThread([handler, use_gpu, frame_rate, background_color
 #ifdef _WIN32
                                        , host_hwnd
 #endif
@@ -129,6 +130,7 @@ void WebviewApp::CreateBrowser(CefRefPtr<WebviewHandler> handler) {
         // Specify CEF browser settings here.
         CefBrowserSettings browser_settings;
         browser_settings.windowless_frame_rate = frame_rate;
+        browser_settings.background_color = background_color;
 
         std::string url = "about:blank";
 

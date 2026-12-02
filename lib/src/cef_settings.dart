@@ -33,4 +33,8 @@ class CefSettings {
   /// Set to `false` before initializing any [WebViewController] to force the CPU
   /// pixel-buffer fallback path.
   bool enableGpuAcceleration = true;
+
+  /// Default opaque white (0xFFFFFFFF) to avoid unnecessary alpha compositing in OSR.
+  /// Set to 0x00000000 if transparent webpage background is required.
+  int backgroundColor = 0xFFFFFFFF;
 }

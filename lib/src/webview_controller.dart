@@ -28,6 +28,7 @@ _startCEF() async {
       'cachePath': GlobalCefSettings.cachePath,
       'rootCachePath': GlobalCefSettings.rootCachePath,
       'enableGpuAcceleration': GlobalCefSettings.enableGpuAcceleration,
+      'backgroundColor': GlobalCefSettings.backgroundColor,
     });
   }
 

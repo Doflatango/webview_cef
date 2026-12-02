@@ -25,6 +25,12 @@ public:
     bool IsGpuAccelerationActive() const {
         return gpu_acceleration_active_.load(std::memory_order_acquire);
     }
+    void SetBackgroundColor(cef_color_t color) {
+        background_color_.store(color, std::memory_order_release);
+    }
+    cef_color_t BackgroundColor() const {
+        return background_color_.load(std::memory_order_acquire);
+    }
 #ifdef _WIN32
     void SetHostHwnd(HWND hwnd) { host_hwnd_ = hwnd; }
     HWND HostHwnd() const { return host_hwnd_; }
@@ -62,6 +68,7 @@ public:
 private:
     std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> plugin_channel_;
     std::atomic<bool> gpu_acceleration_active_{false};
+    std::atomic<cef_color_t> background_color_{CefColorSetARGB(255, 255, 255, 255)};
 #ifdef _WIN32
     HWND host_hwnd_ = nullptr;
 #endif

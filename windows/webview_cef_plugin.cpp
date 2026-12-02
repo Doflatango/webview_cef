@@ -786,12 +786,20 @@ int QueryMonitorRefreshRate(HWND hwnd) {
 			if (!init) {
 				auto cefSettings = GetCefSettings(method_call);
 				bool enable_gpu = true;
+				cef_color_t background_color = CefColorSetARGB(255, 255, 255, 255);
 				if (const auto* map = std::get_if<flutter::EncodableMap>(method_call.arguments())) {
 					enable_gpu = GetOptionalValue<bool>(*map, "enableGpuAcceleration").value_or(true);
+					const auto bg_it = map->find(flutter::EncodableValue("backgroundColor"));
+					if (bg_it != map->end()) {
+						if (const auto bg_val = bg_it->second.TryGetLongValue()) {
+							background_color = static_cast<cef_color_t>(static_cast<uint32_t>(*bg_val));
+						}
+					}
 				}
 				const bool gpu_active = enable_gpu && D3D11SharedDevice::IsAvailable();
 				if (app) {
 					app->SetGpuAccelerationActive(gpu_active);
+					app->SetBackgroundColor(background_color);
 					app->SetHostHwnd(flutter_view_hwnd_);
 				}
 				if (gpu_active) {
