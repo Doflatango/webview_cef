@@ -24,6 +24,9 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace
 {
@@ -202,6 +205,9 @@ public:
     void Invalidate();
     void SetUseGpuSharedTexture(bool enabled);
     bool IsUsingGpuSharedTexture() const;
+#ifdef _WIN32
+    void SetHostHwnd(HWND hwnd) { host_hwnd_.store(hwnd, std::memory_order_release); }
+#endif
 
     void StartRenderBenchmark();
     flutter::EncodableMap StopRenderBenchmark();
@@ -243,6 +249,9 @@ private:
     std::shared_ptr<TextureHandler> texture_handler_;
     bool use_gpu_shared_texture_ = false;
     std::atomic<bool> scroll_offset_tracking_enabled_{false};
+#ifdef _WIN32
+    std::atomic<HWND> host_hwnd_{nullptr};
+#endif
 
     std::chrono::steady_clock::time_point bench_wall_start_{};
     std::unordered_map<uint32_t, uint64_t> bench_proc_cpu_start_;

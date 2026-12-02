@@ -828,6 +828,7 @@ int QueryMonitorRefreshRate(HWND hwnd) {
 			const auto dpi = GetOptionalValue<double>(*map, "dpi").value_or(1);
 			CefRefPtr<WebviewHandler> handler = new WebviewHandler(messenger, *browser_id, static_cast<float>(dpi));
 			handler->SetUseGpuSharedTexture(app && app->IsGpuAccelerationActive());
+			handler->SetHostHwnd(flutter_view_hwnd_);
 			app->CreateBrowser(handler);
 			if (headless) {
 				result->Success();

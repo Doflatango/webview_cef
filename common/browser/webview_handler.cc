@@ -1444,16 +1444,42 @@ bool WebviewHandler::GetScreenInfo(CefRefPtr<CefBrowser> browser, CefScreenInfo&
     CEF_REQUIRE_UI_THREAD();
 
     float dpi = 1.0f;
+    int view_w = 1;
+    int view_h = 1;
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        dpi = this->dpi_;
-    }
-    if (screen_info.device_scale_factor != dpi) {
-        screen_info.device_scale_factor = dpi;
-        return true;
+        dpi = this->dpi_ > 0.0f ? this->dpi_ : 1.0f;
+        view_w = width_ < 1 ? 1 : static_cast<int>(width_);
+        view_h = height_ < 1 ? 1 : static_cast<int>(height_);
     }
 
-    return false;
+    screen_info.device_scale_factor = dpi;
+    screen_info.depth = 32;
+    screen_info.depth_per_component = 8;
+    screen_info.is_monochrome = false;
+    screen_info.rect = CefRect(0, 0, view_w, view_h);
+    screen_info.available_rect = screen_info.rect;
+
+#ifdef _WIN32
+    HWND hwnd = host_hwnd_.load(std::memory_order_acquire);
+    HMONITOR monitor = ::MonitorFromWindow(
+        hwnd ? hwnd : ::GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    if (monitor && ::GetMonitorInfoW(monitor, &mi)) {
+        auto to_dip_rect = [dpi](const RECT& r) -> CefRect {
+            const int x = static_cast<int>(std::floor(static_cast<double>(r.left) / dpi));
+            const int y = static_cast<int>(std::floor(static_cast<double>(r.top) / dpi));
+            const int w = std::max(1, static_cast<int>(std::round(static_cast<double>(r.right - r.left) / dpi)));
+            const int h = std::max(1, static_cast<int>(std::round(static_cast<double>(r.bottom - r.top) / dpi)));
+            return CefRect(x, y, w, h);
+        };
+        screen_info.rect = to_dip_rect(mi.rcMonitor);
+        screen_info.available_rect = to_dip_rect(mi.rcWork);
+    }
+#endif
+
+    return true;
 }
 
 void WebviewHandler::OnPaint(CefRefPtr<CefBrowser> browser, CefRenderHandler::PaintElementType type,
