@@ -16,10 +16,12 @@
 #include <flutter/event_channel.h>
 #include <flutter/method_result.h>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace
@@ -194,6 +196,9 @@ public:
     void DeattachView();
     void Invalidate();
 
+    void StartRenderBenchmark();
+    flutter::EncodableMap StopRenderBenchmark();
+
     // Host window focus/activation synchronization
     void OnHostWindowActiveChanged(bool active);
 
@@ -228,6 +233,10 @@ private:
 
     mutable std::mutex paint_mutex_;
     std::shared_ptr<TextureHandler> texture_handler_;
+
+    std::chrono::steady_clock::time_point bench_wall_start_{};
+    std::unordered_map<uint32_t, uint64_t> bench_proc_cpu_start_;
+    bool bench_started_ = false;
 
     CefRefPtr<CefBrowser> browser_;
     std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> browser_channel_;

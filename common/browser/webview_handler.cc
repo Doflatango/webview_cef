@@ -4,11 +4,21 @@
 
 #include "webview_handler.h"
 
+#include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
+#ifdef _WIN32
+#ifndef PSAPI_VERSION
+#define PSAPI_VERSION 2
+#endif
+#include <windows.h>
+#include <psapi.h>
+#include <tlhelp32.h>
+#endif
 #include <flutter/event_stream_handler_functions.h>
 #include <flutter/method_channel.h>
 #include <flutter/method_result_functions.h>
@@ -224,6 +234,169 @@ public:
 
     IMPLEMENT_REFCOUNTING(CustomPdfPrintCallback);
 };
+
+flutter::EncodableMap ComputeSeriesStats(std::vector<double> values) {
+    flutter::EncodableMap m;
+    const size_t n = values.size();
+    m[flutter::EncodableValue("count")] = flutter::EncodableValue(static_cast<int64_t>(n));
+    if (n == 0) {
+        m[flutter::EncodableValue("avg")] = flutter::EncodableValue(0.0);
+        m[flutter::EncodableValue("p50")] = flutter::EncodableValue(0.0);
+        m[flutter::EncodableValue("p95")] = flutter::EncodableValue(0.0);
+        m[flutter::EncodableValue("p99")] = flutter::EncodableValue(0.0);
+        m[flutter::EncodableValue("max")] = flutter::EncodableValue(0.0);
+        return m;
+    }
+
+    const double sum = std::accumulate(values.begin(), values.end(), 0.0);
+    std::sort(values.begin(), values.end());
+    auto percentile = [&](double p) -> double {
+        const double idx = p * static_cast<double>(n - 1);
+        const size_t lo = static_cast<size_t>(std::floor(idx));
+        const size_t hi = static_cast<size_t>(std::ceil(idx));
+        if (lo == hi) return values[lo];
+        const double frac = idx - static_cast<double>(lo);
+        return values[lo] * (1.0 - frac) + values[hi] * frac;
+    };
+
+    m[flutter::EncodableValue("avg")] = flutter::EncodableValue(sum / static_cast<double>(n));
+    m[flutter::EncodableValue("p50")] = flutter::EncodableValue(percentile(0.50));
+    m[flutter::EncodableValue("p95")] = flutter::EncodableValue(percentile(0.95));
+    m[flutter::EncodableValue("p99")] = flutter::EncodableValue(percentile(0.99));
+    m[flutter::EncodableValue("max")] = flutter::EncodableValue(values.back());
+    return m;
+}
+
+#ifdef _WIN32
+std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int needed = ::WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                                       nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) return {};
+    std::string out(static_cast<size_t>(needed), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()),
+                          out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+uint64_t FileTimeToUint64(const FILETIME& ft) {
+    ULARGE_INTEGER li;
+    li.LowPart = ft.dwLowDateTime;
+    li.HighPart = ft.dwHighDateTime;
+    return li.QuadPart;
+}
+
+std::wstring GetCurrentExeBaseNameLower() {
+    wchar_t buf[MAX_PATH] = {};
+    DWORD len = ::GetModuleFileNameW(nullptr, buf, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return {};
+    std::wstring full(buf, len);
+    const size_t pos = full.find_last_of(L"\\/");
+    std::wstring name = (pos == std::wstring::npos) ? full : full.substr(pos + 1);
+    std::transform(name.begin(), name.end(), name.begin(), ::towlower);
+    return name;
+}
+
+struct ProcessGroupSnapshot {
+    std::unordered_map<uint32_t, uint64_t> cpu_ticks_100ns;
+    int32_t process_count = 0;
+    double working_set_mb = 0.0;
+    double private_commit_mb = 0.0;
+};
+
+ProcessGroupSnapshot CaptureProcessGroupSnapshot() {
+    ProcessGroupSnapshot snap;
+    const std::wstring target_exe = GetCurrentExeBaseNameLower();
+    if (target_exe.empty()) return snap;
+
+    HANDLE hSnap = ::CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (hSnap == INVALID_HANDLE_VALUE) return snap;
+
+    PROCESSENTRY32W pe = {};
+    pe.dwSize = sizeof(pe);
+    if (::Process32FirstW(hSnap, &pe)) {
+        do {
+            std::wstring exe(pe.szExeFile);
+            std::transform(exe.begin(), exe.end(), exe.begin(), ::towlower);
+            if (exe != target_exe) continue;
+
+            HANDLE hProc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+                                         FALSE, pe.th32ProcessID);
+            if (!hProc) {
+                hProc = ::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            }
+            if (!hProc) continue;
+
+            snap.process_count++;
+            FILETIME creation{}, exit{}, kernel{}, user{};
+            if (::GetProcessTimes(hProc, &creation, &exit, &kernel, &user)) {
+                snap.cpu_ticks_100ns[pe.th32ProcessID] =
+                    FileTimeToUint64(kernel) + FileTimeToUint64(user);
+            }
+
+            PROCESS_MEMORY_COUNTERS_EX pmc = {};
+            pmc.cb = sizeof(pmc);
+            if (::K32GetProcessMemoryInfo(
+                    hProc, reinterpret_cast<PPROCESS_MEMORY_COUNTERS>(&pmc), sizeof(pmc))) {
+                constexpr double kBytesPerMb = 1024.0 * 1024.0;
+                snap.working_set_mb += static_cast<double>(pmc.WorkingSetSize) / kBytesPerMb;
+                snap.private_commit_mb += static_cast<double>(pmc.PrivateUsage) / kBytesPerMb;
+            }
+            ::CloseHandle(hProc);
+        } while (::Process32NextW(hSnap, &pe));
+    }
+    ::CloseHandle(hSnap);
+    return snap;
+}
+
+struct DisplaySystemInfo {
+    int32_t refresh_hz = 60;
+    int32_t monitor_width = 0;
+    int32_t monitor_height = 0;
+    int32_t cpu_cores = 1;
+    std::string gpu_adapter;
+};
+
+DisplaySystemInfo QueryDisplaySystemInfo() {
+    DisplaySystemInfo info;
+    SYSTEM_INFO si = {};
+    ::GetSystemInfo(&si);
+    info.cpu_cores = si.dwNumberOfProcessors > 0 ? static_cast<int32_t>(si.dwNumberOfProcessors) : 1;
+
+    HWND hwnd = ::GetActiveWindow();
+    if (!hwnd) hwnd = ::GetForegroundWindow();
+    HMONITOR mon = ::MonitorFromWindow(hwnd ? hwnd : ::GetDesktopWindow(), MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi = {};
+    mi.cbSize = sizeof(mi);
+    if (::GetMonitorInfoW(mon, &mi)) {
+        DEVMODEW dm = {};
+        dm.dmSize = sizeof(dm);
+        if (::EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm)) {
+            if (dm.dmDisplayFrequency >= 24) {
+                info.refresh_hz = static_cast<int32_t>(dm.dmDisplayFrequency);
+            }
+            info.monitor_width = static_cast<int32_t>(dm.dmPelsWidth);
+            info.monitor_height = static_cast<int32_t>(dm.dmPelsHeight);
+        }
+        DISPLAY_DEVICEW adapter = {};
+        adapter.cb = sizeof(adapter);
+        for (DWORD i = 0; ::EnumDisplayDevicesW(nullptr, i, &adapter, 0); ++i) {
+            if (std::wstring(adapter.DeviceName) == std::wstring(mi.szDevice)) {
+                info.gpu_adapter = WideToUtf8(adapter.DeviceString);
+                break;
+            }
+        }
+        if (info.gpu_adapter.empty()) {
+            DISPLAY_DEVICEW dd = {};
+            dd.cb = sizeof(dd);
+            if (::EnumDisplayDevicesW(mi.szDevice, 0, &dd, 0)) {
+                info.gpu_adapter = WideToUtf8(dd.DeviceString);
+            }
+        }
+    }
+    return info;
+}
+#endif
 
 }  // namespace
 
@@ -659,6 +832,121 @@ void WebviewHandler::Invalidate() {
             browser->GetHost()->Invalidate(CefBrowserHost::PaintElementType::PET_VIEW);
         }
     });
+}
+
+void WebviewHandler::StartRenderBenchmark() {
+    bench_wall_start_ = std::chrono::steady_clock::now();
+    bench_proc_cpu_start_.clear();
+#ifdef _WIN32
+    bench_proc_cpu_start_ = CaptureProcessGroupSnapshot().cpu_ticks_100ns;
+#endif
+    bench_started_ = true;
+
+    std::shared_ptr<TextureHandler> texture;
+    {
+        std::lock_guard<std::mutex> lock(paint_mutex_);
+        texture = texture_handler_;
+    }
+    if (texture) {
+        texture->StartBenchmark();
+    }
+}
+
+flutter::EncodableMap WebviewHandler::StopRenderBenchmark() {
+    const auto wall_end = std::chrono::steady_clock::now();
+
+    std::shared_ptr<TextureHandler> texture;
+    {
+        std::lock_guard<std::mutex> lock(paint_mutex_);
+        texture = texture_handler_;
+    }
+
+    RenderBenchmarkMetrics metrics;
+    if (texture) {
+        metrics = texture->StopBenchmark();
+    } else if (bench_started_) {
+        metrics.duration_ms = std::chrono::duration<double, std::milli>(
+            wall_end - bench_wall_start_).count();
+    }
+
+    flutter::EncodableMap result;
+    result[flutter::EncodableValue("backend")] = flutter::EncodableValue(metrics.backend);
+    result[flutter::EncodableValue("durationMs")] = flutter::EncodableValue(metrics.duration_ms);
+    result[flutter::EncodableValue("textureWidth")] = flutter::EncodableValue(metrics.width);
+    result[flutter::EncodableValue("textureHeight")] = flutter::EncodableValue(metrics.height);
+    result[flutter::EncodableValue("paintCount")] = flutter::EncodableValue(metrics.paint_count);
+    result[flutter::EncodableValue("consumeCount")] = flutter::EncodableValue(metrics.consume_count);
+    result[flutter::EncodableValue("droppedFrames")] = flutter::EncodableValue(metrics.dropped_frames);
+    result[flutter::EncodableValue("paintFps")] = flutter::EncodableValue(metrics.paint_fps);
+    result[flutter::EncodableValue("consumeFps")] = flutter::EncodableValue(metrics.consume_fps);
+    result[flutter::EncodableValue("lockWaitMs")] =
+        flutter::EncodableValue(ComputeSeriesStats(std::move(metrics.lock_wait_ms)));
+    result[flutter::EncodableValue("paintCopyMs")] =
+        flutter::EncodableValue(ComputeSeriesStats(std::move(metrics.paint_copy_ms)));
+    result[flutter::EncodableValue("paintTotalMs")] =
+        flutter::EncodableValue(ComputeSeriesStats(std::move(metrics.paint_total_ms)));
+    result[flutter::EncodableValue("uploadHoldMs")] =
+        flutter::EncodableValue(ComputeSeriesStats(std::move(metrics.upload_hold_ms)));
+
+    flutter::EncodableList buckets;
+    buckets.reserve(metrics.per_second.size());
+    for (const auto& b : metrics.per_second) {
+        flutter::EncodableMap bm;
+        bm[flutter::EncodableValue("second")] = flutter::EncodableValue(b.second_index + 1);
+        bm[flutter::EncodableValue("paintCount")] = flutter::EncodableValue(b.paint_count);
+        bm[flutter::EncodableValue("consumeCount")] = flutter::EncodableValue(b.consume_count);
+        bm[flutter::EncodableValue("avgLockWaitMs")] = flutter::EncodableValue(
+            b.paint_count > 0 ? b.lock_wait_sum_ms / static_cast<double>(b.paint_count) : 0.0);
+        bm[flutter::EncodableValue("avgPaintCopyMs")] = flutter::EncodableValue(
+            b.paint_count > 0 ? b.paint_copy_sum_ms / static_cast<double>(b.paint_count) : 0.0);
+        bm[flutter::EncodableValue("avgPaintTotalMs")] = flutter::EncodableValue(
+            b.paint_count > 0 ? b.paint_total_sum_ms / static_cast<double>(b.paint_count) : 0.0);
+        bm[flutter::EncodableValue("avgUploadHoldMs")] = flutter::EncodableValue(
+            b.upload_hold_count > 0 ? b.upload_hold_sum_ms / static_cast<double>(b.upload_hold_count) : 0.0);
+        buckets.push_back(flutter::EncodableValue(std::move(bm)));
+    }
+    result[flutter::EncodableValue("perSecond")] = flutter::EncodableValue(std::move(buckets));
+
+#ifdef _WIN32
+    const auto end_snap = CaptureProcessGroupSnapshot();
+    const auto sys_info = QueryDisplaySystemInfo();
+    double cpu_total_percent = 0.0;
+    double cpu_cores_used = 0.0;
+    if (bench_started_) {
+        const double wall_sec = std::chrono::duration<double>(wall_end - bench_wall_start_).count();
+        if (wall_sec > 0.0) {
+            uint64_t delta_ticks_100ns = 0;
+            for (const auto& [pid, end_ticks] : end_snap.cpu_ticks_100ns) {
+                auto it = bench_proc_cpu_start_.find(pid);
+                if (it != bench_proc_cpu_start_.end()) {
+                    if (end_ticks >= it->second) {
+                        delta_ticks_100ns += (end_ticks - it->second);
+                    }
+                } else {
+                    delta_ticks_100ns += end_ticks;
+                }
+            }
+            const double cpu_sec = static_cast<double>(delta_ticks_100ns) / 10000000.0;
+            cpu_cores_used = cpu_sec / wall_sec;
+            cpu_total_percent = (cpu_cores_used / static_cast<double>(sys_info.cpu_cores)) * 100.0;
+        }
+    }
+
+    result[flutter::EncodableValue("processCount")] = flutter::EncodableValue(end_snap.process_count);
+    result[flutter::EncodableValue("cpuCores")] = flutter::EncodableValue(sys_info.cpu_cores);
+    result[flutter::EncodableValue("cpuPercent")] = flutter::EncodableValue(cpu_total_percent);
+    result[flutter::EncodableValue("cpuCoresUsed")] = flutter::EncodableValue(cpu_cores_used);
+    result[flutter::EncodableValue("workingSetMb")] = flutter::EncodableValue(end_snap.working_set_mb);
+    result[flutter::EncodableValue("privateCommitMb")] = flutter::EncodableValue(end_snap.private_commit_mb);
+    result[flutter::EncodableValue("monitorRefreshHz")] = flutter::EncodableValue(sys_info.refresh_hz);
+    result[flutter::EncodableValue("monitorWidth")] = flutter::EncodableValue(sys_info.monitor_width);
+    result[flutter::EncodableValue("monitorHeight")] = flutter::EncodableValue(sys_info.monitor_height);
+    result[flutter::EncodableValue("gpuAdapter")] = flutter::EncodableValue(sys_info.gpu_adapter);
+#endif
+
+    bench_started_ = false;
+    bench_proc_cpu_start_.clear();
+    return result;
 }
 
 bool WebviewHandler::DoClose(CefRefPtr<CefBrowser> browser) {
@@ -1419,6 +1707,13 @@ void WebviewHandler::HandleMethodCall(
     else if (method == "invalidate") {
         this->Invalidate();
         result->Success();
+    }
+    else if (method == "startRenderBenchmark") {
+        this->StartRenderBenchmark();
+        result->Success();
+    }
+    else if (method == "stopRenderBenchmark") {
+        result->Success(flutter::EncodableValue(this->StopRenderBenchmark()));
     }
     else if (method == "dispose") {
         this->Unfocus();

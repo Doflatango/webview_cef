@@ -172,6 +172,49 @@ class WebViewController extends ChangeNotifier {
     await _broswerChannel.invokeMethod<int>('invalidate');
   }
 
+  /// Starts native C++ OSR render benchmark instrumentation on this browser.
+  Future<void> startRenderBenchmark() async {
+    if (!_isBrowserReady) return;
+    await _broswerChannel.invokeMethod('startRenderBenchmark');
+  }
+
+  /// Stops native C++ OSR render benchmark instrumentation and returns
+  /// collected paint/consume FPS, lock wait, copy, upload hold, and process metrics.
+  Future<Map<String, dynamic>?> stopRenderBenchmark() async {
+    if (!_isBrowserReady) return null;
+    final raw = await _broswerChannel.invokeMethod<dynamic>('stopRenderBenchmark');
+    if (raw is! Map) return null;
+    return _deepConvertMap(raw);
+  }
+
+  /// Dispatches a mouse-wheel scroll delta through the same native OSR path
+  /// used by user scroll interactions.
+  Future<void> sendScrollDelta(
+    Offset position,
+    int dx,
+    int dy, {
+    int modifiers = 0,
+  }) =>
+      _setScrollDelta(position, dx, dy, modifiers: modifiers);
+
+  static Map<String, dynamic> _deepConvertMap(Map<dynamic, dynamic> input) {
+    final result = <String, dynamic>{};
+    input.forEach((key, value) {
+      result[key.toString()] = _deepConvertValue(value);
+    });
+    return result;
+  }
+
+  static dynamic _deepConvertValue(dynamic value) {
+    if (value is Map) {
+      return _deepConvertMap(value);
+    }
+    if (value is List) {
+      return value.map(_deepConvertValue).toList();
+    }
+    return value;
+  }
+
   Future<dynamic> _methodCallhandler(MethodCall call) async {
     switch (call.method) {
       case 'onBrowserCreated':

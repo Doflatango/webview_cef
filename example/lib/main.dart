@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:path/path.dart';
 import 'package:provider/provider.dart';
 
+import 'scroll_benchmark.dart';
 import 'webview_tab_controller.dart';
 
 void main() {
@@ -142,7 +143,61 @@ class _BrowserViewState extends State<BrowserView> with AutomaticKeepAliveClient
 
   WebViewController get _controller => widget.webViewTabController.webViewController;
   final _textController = TextEditingController();
+  final GlobalKey _webViewKey = GlobalKey();
   bool _pdfBackgroundsEnabled = true;
+  bool _isBenchmarking = false;
+
+  Future<void> _runScrollBenchmark(ScrollBenchmarkMode mode) async {
+    if (_isBenchmarking) return;
+    if (widget.webViewTabController.hidden) {
+      ScaffoldMessenger.of(this.context).showSnackBar(
+        const SnackBar(content: Text('请先 Attach WebView 再开始压测')),
+      );
+      return;
+    }
+
+    setState(() => _isBenchmarking = true);
+    try {
+      final renderBox = _webViewKey.currentContext?.findRenderObject() as RenderBox?;
+      final viewportSize = (renderBox != null && renderBox.hasSize)
+          ? renderBox.size
+          : MediaQuery.of(this.context).size;
+      final dpr = MediaQuery.of(this.context).devicePixelRatio;
+
+      final result = await ScrollBenchmarkRunner.run(
+        controller: _controller,
+        viewportLogicalSize: viewportSize,
+        devicePixelRatio: dpr,
+        mode: mode,
+      );
+
+      debugPrint('[benchmark] Report written to ${result.reportPath}');
+      if (!mounted) return;
+      ScaffoldMessenger.of(this.context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 8),
+          content: Text(
+            '压测完成 | Paint: ${result.paintFps.toStringAsFixed(1)} fps, '
+            'Consume: ${result.consumeFps.toStringAsFixed(1)} fps, '
+            'Flutter: ${result.flutterFps.toStringAsFixed(1)} fps, '
+            'Raster P95: ${result.rasterP95Ms.toStringAsFixed(1)} ms, '
+            'CPU: ${result.cpuPercent.toStringAsFixed(1)}%\n'
+            '报告已保存: ${result.reportPath}',
+          ),
+        ),
+      );
+    } catch (e) {
+      debugPrint('[benchmark] Failed: $e');
+      if (!mounted) return;
+      ScaffoldMessenger.of(this.context).showSnackBar(
+        SnackBar(content: Text('压测失败: $e')),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _isBenchmarking = false);
+      }
+    }
+  }
 
   // Paper sizes in microns (1 inch = 25400 microns, 1 mm = 1000 microns).
   static const int _a4WidthMicrons = 210000;
@@ -193,7 +248,7 @@ class _BrowserViewState extends State<BrowserView> with AutomaticKeepAliveClient
 
   // Platform messages are asynchronous, so we initialize in an async method.
   Future<void> initPlatformState() async {
-    _textController.text = 'https://baidu.com';
+    _textController.text = 'https://flutter.dev';
 
     _controller.onTitleChanged = (s) => widget.webViewTabController.title = s;
     _controller.onUrlChanged = (url) => _textController.text = url;
@@ -288,6 +343,35 @@ class _BrowserViewState extends State<BrowserView> with AutomaticKeepAliveClient
             ),
             SizedBox(
               height: 48,
+              child: _isBenchmarking
+                  ? const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 14),
+                      child: Center(
+                        child: SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      ),
+                    )
+                  : Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: '一键滚动压测当前页面 (5s → benchmark/*.md)',
+                          icon: const Icon(Icons.speed),
+                          onPressed: () => _runScrollBenchmark(ScrollBenchmarkMode.currentPage),
+                        ),
+                        IconButton(
+                          tooltip: '一键滚动压测内置高压测试页 (5s → benchmark/*.md)',
+                          icon: const Icon(Icons.science),
+                          onPressed: () => _runScrollBenchmark(ScrollBenchmarkMode.stressTestPage),
+                        ),
+                      ],
+                    ),
+            ),
+            SizedBox(
+              height: 48,
               child: PopupMenuButton<String>(
                 tooltip: 'Print to PDF',
                 icon: const Icon(Icons.picture_as_pdf),
@@ -363,7 +447,14 @@ class _BrowserViewState extends State<BrowserView> with AutomaticKeepAliveClient
     return Selector<WebViewTabController, bool>(
       selector: (_, t) => t.hidden,
       builder: (context, hidden, _) {
-        if (!hidden) return Expanded(child: WebView(_controller));
+        if (!hidden) {
+          return Expanded(
+            child: SizedBox.expand(
+              key: _webViewKey,
+              child: WebView(_controller),
+            ),
+          );
+        }
 
         return TextButton(
           child: const Text('Attachs to the headless WebView'),
