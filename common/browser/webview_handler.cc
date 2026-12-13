@@ -6,16 +6,19 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <iostream>
 #include <numeric>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #ifdef _WIN32
 #ifndef PSAPI_VERSION
 #define PSAPI_VERSION 2
 #endif
 #include <windows.h>
+#include <dwmapi.h>
 #include <psapi.h>
 #include <tlhelp32.h>
 #endif
@@ -52,6 +55,71 @@ std::function<void(WebviewHandler*)> g_focus_lost_callback = nullptr;
 // Accessed strictly on the CEF UI thread (OnAfterCreated, DoClose, NotifyDisplayRefreshRateChanged).
 std::vector<CefRefPtr<WebviewHandler>> g_active_handlers;
 
+#ifdef _WIN32
+std::mutex g_vsync_mutex;
+std::condition_variable g_vsync_cv;
+std::thread g_vsync_thread;
+bool g_vsync_running = false;
+int g_attached_gpu_views = 0;
+std::atomic<int> g_vsync_fallback_fps{60};
+std::atomic<bool> g_begin_frame_pending{false};
+std::atomic<int64_t> g_last_vsync_ns{0};
+std::atomic<int64_t> g_vsync_period_ns{16666667};
+std::atomic<int64_t> g_begin_frame_phase_ns{8333333};
+
+int64_t SteadyNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+int64_t QueryDwmVsyncPeriodNs(int fallback_fps) {
+    DWM_TIMING_INFO timing = {};
+    timing.cbSize = sizeof(timing);
+    if (SUCCEEDED(::DwmGetCompositionTimingInfo(nullptr, &timing)) &&
+        timing.qpcRefreshPeriod > 0) {
+        LARGE_INTEGER freq = {};
+        if (::QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            const double sec = static_cast<double>(timing.qpcRefreshPeriod) /
+                               static_cast<double>(freq.QuadPart);
+            const int64_t ns = static_cast<int64_t>(sec * 1e9);
+            if (ns >= 4000000LL && ns <= 40000000LL) {
+                return ns;
+            }
+        }
+    }
+    return 1000000000LL / std::clamp(fallback_fps, 30, 144);
+}
+
+void WaitHighResNs(HANDLE timer, int64_t delay_ns) {
+    if (delay_ns <= 100000) {
+        return;
+    }
+    if (timer) {
+        LARGE_INTEGER due_time;
+        // Relative time in 100ns units (negative = relative).
+        due_time.QuadPart = -(delay_ns / 100);
+        if (::SetWaitableTimer(timer, &due_time, 0, nullptr, nullptr, FALSE)) {
+            ::WaitForSingleObject(timer, INFINITE);
+            return;
+        }
+    }
+    std::this_thread::sleep_for(std::chrono::nanoseconds(delay_ns));
+}
+
+void UpdateAttachedGpuViewCount(int delta) {
+    bool should_notify = false;
+    {
+        std::lock_guard<std::mutex> lock(g_vsync_mutex);
+        const int prev = g_attached_gpu_views;
+        g_attached_gpu_views = std::max(0, g_attached_gpu_views + delta);
+        should_notify = (prev == 0 && g_attached_gpu_views > 0);
+    }
+    if (should_notify) {
+        g_vsync_cv.notify_one();
+    }
+}
+#endif
+
 constexpr uint32_t kColorUnderline = 0xFF000000;
 constexpr uint32_t kColorBgColor = 0x00000000;
 
@@ -84,11 +152,13 @@ struct MouseMoveArgs {
 };
 
 struct ScrollArgs {
-    int x = 0;
-    int y = 0;
-    int dx = 0;
-    int dy = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float dx = 0.0f;
+    float dy = 0.0f;
     uint32_t modifiers = 0;
+    bool is_precise = false;
+    cef_wheel_event_phase_t phase = CEF_WHEEL_PHASE_NONE;
 };
 
 CefBrowserHost::MouseButtonType IntToMouseButton(int button) {
@@ -149,15 +219,42 @@ std::optional<MouseMoveArgs> GetMouseMoveFromArgs(const flutter::EncodableValue*
     return result;
 }
 
+std::optional<float> ReadEncodableFloat(const flutter::EncodableValue& value) {
+    if (const auto* d = std::get_if<double>(&value)) {
+        return static_cast<float>(*d);
+    }
+    if (const auto* i32 = std::get_if<int32_t>(&value)) {
+        return static_cast<float>(*i32);
+    }
+    if (const auto* i64 = std::get_if<int64_t>(&value)) {
+        return static_cast<float>(*i64);
+    }
+    return std::nullopt;
+}
+
+cef_wheel_event_phase_t SanitizeWheelPhase(int raw_phase) {
+    switch (raw_phase) {
+        case CEF_WHEEL_PHASE_BEGAN:
+        case CEF_WHEEL_PHASE_STATIONARY:
+        case CEF_WHEEL_PHASE_CHANGED:
+        case CEF_WHEEL_PHASE_ENDED:
+        case CEF_WHEEL_PHASE_CANCELLED:
+        case CEF_WHEEL_PHASE_MAY_BEGIN:
+            return static_cast<cef_wheel_event_phase_t>(raw_phase);
+        default:
+            return CEF_WHEEL_PHASE_NONE;
+    }
+}
+
 std::optional<ScrollArgs> GetScrollFromArgs(const flutter::EncodableValue* args) {
     const auto* list = std::get_if<flutter::EncodableList>(args);
     if (!list || list->size() < 4) {
         return std::nullopt;
     }
-    const auto* x = std::get_if<int>(&(*list)[0]);
-    const auto* y = std::get_if<int>(&(*list)[1]);
-    const auto* dx = std::get_if<int>(&(*list)[2]);
-    const auto* dy = std::get_if<int>(&(*list)[3]);
+    const auto x = ReadEncodableFloat((*list)[0]);
+    const auto y = ReadEncodableFloat((*list)[1]);
+    const auto dx = ReadEncodableFloat((*list)[2]);
+    const auto dy = ReadEncodableFloat((*list)[3]);
     if (!x || !y || !dx || !dy) {
         return std::nullopt;
     }
@@ -167,8 +264,19 @@ std::optional<ScrollArgs> GetScrollFromArgs(const flutter::EncodableValue* args)
     result.dx = *dx;
     result.dy = *dy;
     if (list->size() >= 5) {
-        const auto* mods = std::get_if<int>(&(*list)[4]);
-        if (mods) result.modifiers = static_cast<uint32_t>(*mods);
+        if (const auto* mods = std::get_if<int32_t>(&(*list)[4])) {
+            result.modifiers = static_cast<uint32_t>(*mods);
+        }
+    }
+    if (list->size() >= 6) {
+        if (const auto* precise = std::get_if<bool>(&(*list)[5])) {
+            result.is_precise = *precise;
+        }
+    }
+    if (list->size() >= 7) {
+        if (const auto* raw_phase = std::get_if<int32_t>(&(*list)[6])) {
+            result.phase = SanitizeWheelPhase(*raw_phase);
+        }
     }
     return result;
 }
@@ -462,6 +570,9 @@ void WebviewHandler::NotifyHostWindowActiveChanged(bool active) {
 // static
 void WebviewHandler::NotifyDisplayRefreshRateChanged(int fps) {
     const int clamped_fps = std::clamp(fps, 30, 144);
+#ifdef _WIN32
+    g_vsync_fallback_fps.store(clamped_fps, std::memory_order_relaxed);
+#endif
     PostToCefUiThread([clamped_fps]() {
         for (const auto& handler : g_active_handlers) {
             if (!handler || !handler->IsUsingGpuSharedTexture()) {
@@ -474,6 +585,164 @@ void WebviewHandler::NotifyDisplayRefreshRateChanged(int fps) {
         }
     });
 }
+
+#ifdef _WIN32
+// static
+void WebviewHandler::NotifyAcceleratedPaintCompleted() {
+    const int64_t period_ns = g_vsync_period_ns.load(std::memory_order_relaxed);
+    const int64_t last_vsync_ns = g_last_vsync_ns.load(std::memory_order_relaxed);
+    if (period_ns <= 0 || last_vsync_ns <= 0) {
+        return;
+    }
+
+    const int64_t now_ns = SteadyNowNs();
+    int64_t arrival_offset_ns = (now_ns - last_vsync_ns) % period_ns;
+    if (arrival_offset_ns < 0) {
+        arrival_offset_ns += period_ns;
+    }
+
+    // Target landing right around the middle of the VSync interval (~55%),
+    // safely after Flutter's raster window (0..3ms) and well before the next VSync.
+    const int64_t target_offset_ns = (period_ns * 55) / 100;
+    int64_t error_ns = arrival_offset_ns - target_offset_ns;
+    const int64_t half_period = period_ns / 2;
+    if (error_ns > half_period) {
+        error_ns -= period_ns;
+    } else if (error_ns < -half_period) {
+        error_ns += period_ns;
+    }
+
+    // Deadband of ±12.5% of period (~2ms @ 60Hz) keeps phase completely stable once locked.
+    if (std::abs(error_ns) <= period_ns / 8) {
+        return;
+    }
+
+    constexpr int64_t kMaxStepNs = 500000;  // 0.5 ms per frame
+    const int64_t max_phase_ns = (period_ns * 65) / 100;
+    const int64_t step_ns = std::clamp(-error_ns / 8, -kMaxStepNs, kMaxStepNs);
+    const int64_t phase_ns = std::clamp(
+        g_begin_frame_phase_ns.load(std::memory_order_relaxed) + step_ns,
+        int64_t{0},
+        max_phase_ns);
+    g_begin_frame_phase_ns.store(phase_ns, std::memory_order_relaxed);
+}
+
+// static
+void WebviewHandler::StartExternalBeginFramePump(int fallback_fps) {
+    const int clamped_fps = std::clamp(fallback_fps, 30, 144);
+    g_vsync_fallback_fps.store(clamped_fps, std::memory_order_relaxed);
+    const int64_t init_period_ns = QueryDwmVsyncPeriodNs(clamped_fps);
+    g_vsync_period_ns.store(init_period_ns, std::memory_order_relaxed);
+    g_begin_frame_phase_ns.store(init_period_ns / 3, std::memory_order_relaxed);
+
+    std::lock_guard<std::mutex> lock(g_vsync_mutex);
+    if (g_vsync_running) {
+        return;
+    }
+    g_vsync_running = true;
+    g_begin_frame_pending.store(false, std::memory_order_release);
+    g_vsync_thread = std::thread([]() {
+        HANDLE high_res_timer = ::CreateWaitableTimerExW(
+            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        if (!high_res_timer) {
+            high_res_timer = ::CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        }
+
+        int64_t prev_vsync_ns = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> wait_lock(g_vsync_mutex);
+                g_vsync_cv.wait(wait_lock, []() {
+                    return !g_vsync_running || g_attached_gpu_views > 0;
+                });
+                if (!g_vsync_running) {
+                    break;
+                }
+            }
+
+            // Lock CEF's BeginFrame cadence to the same Windows DWM VSync
+            // that drives Flutter's ANGLE swap chain.
+            const HRESULT hr = ::DwmFlush();
+            const int64_t vsync_ns = SteadyNowNs();
+            if (FAILED(hr)) {
+                const int fps = std::clamp(
+                    g_vsync_fallback_fps.load(std::memory_order_relaxed), 30, 144);
+                WaitHighResNs(high_res_timer, 1000000000LL / fps);
+                prev_vsync_ns = 0;
+            } else {
+                const int64_t cur_period = g_vsync_period_ns.load(std::memory_order_relaxed);
+                if (prev_vsync_ns > 0) {
+                    const int64_t dt = vsync_ns - prev_vsync_ns;
+                    // Ignore outliers (e.g. skipped VSync / window resume) so period never drifts.
+                    if (dt >= (cur_period * 85) / 100 && dt <= (cur_period * 115) / 100) {
+                        const int64_t smoothed = (cur_period * 7 + dt) / 8;
+                        g_vsync_period_ns.store(smoothed, std::memory_order_relaxed);
+                    }
+                }
+                prev_vsync_ns = vsync_ns;
+                g_last_vsync_ns.store(vsync_ns, std::memory_order_relaxed);
+
+                // Phase-shift SendExternalBeginFrame away from t=0 while keeping >=35%
+                // headroom before the next DwmFlush() so we never miss a VSync beat.
+                const int64_t period_ns = g_vsync_period_ns.load(std::memory_order_relaxed);
+                const int64_t max_phase_ns = (period_ns * 65) / 100;
+                const int64_t phase_ns = std::clamp(
+                    g_begin_frame_phase_ns.load(std::memory_order_relaxed),
+                    int64_t{0},
+                    max_phase_ns);
+                WaitHighResNs(high_res_timer, phase_ns);
+            }
+
+            {
+                std::lock_guard<std::mutex> check_lock(g_vsync_mutex);
+                if (!g_vsync_running || g_attached_gpu_views <= 0) {
+                    continue;
+                }
+            }
+
+            if (!g_begin_frame_pending.exchange(true, std::memory_order_acq_rel)) {
+                WebviewHandler::PostToCefUiThread([]() {
+                    g_begin_frame_pending.store(false, std::memory_order_release);
+                    for (const auto& handler : g_active_handlers) {
+                        if (!handler ||
+                            !handler->IsUsingGpuSharedTexture() ||
+                            !handler->HasAttachedView()) {
+                            continue;
+                        }
+                        auto browser = handler->GetBrowser();
+                        if (browser && browser->GetHost()) {
+                            browser->GetHost()->SendExternalBeginFrame();
+                        }
+                    }
+                });
+            }
+        }
+
+        if (high_res_timer) {
+            ::CloseHandle(high_res_timer);
+        }
+    });
+}
+
+// static
+void WebviewHandler::StopExternalBeginFramePump() {
+    std::thread thread_to_join;
+    {
+        std::lock_guard<std::mutex> lock(g_vsync_mutex);
+        if (!g_vsync_running && !g_vsync_thread.joinable()) {
+            return;
+        }
+        g_vsync_running = false;
+        thread_to_join = std::move(g_vsync_thread);
+    }
+    g_vsync_cv.notify_all();
+    if (thread_to_join.joinable() &&
+        thread_to_join.get_id() != std::this_thread::get_id()) {
+        thread_to_join.join();
+    }
+    g_begin_frame_pending.store(false, std::memory_order_release);
+}
+#endif
 
 // static
 void WebviewHandler::SetGlobalImePositionCallback(std::function<void(WebviewHandler*)> cb) {
@@ -796,6 +1065,12 @@ void WebviewHandler::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
         g_active_handlers.emplace_back(this);
     }
 
+#ifdef _WIN32
+    if (IsUsingGpuSharedTexture() && HasAttachedView() && browser->GetHost()) {
+        browser->GetHost()->SendExternalBeginFrame();
+    }
+#endif
+
     InvokeBrowserMethod("onBrowserCreated", nullptr);
 
     // Create the browser-side router for query handling.
@@ -820,18 +1095,37 @@ bool WebviewHandler::IsUsingGpuSharedTexture() const {
     return use_gpu_shared_texture_;
 }
 
+bool WebviewHandler::HasAttachedView() const {
+    std::lock_guard<std::mutex> lock(paint_mutex_);
+    return texture_handler_ != nullptr;
+}
+
 // Returns texture_id
 int64_t WebviewHandler::AttachView() {
     int64_t tid = -1;
     bool created = false;
+#ifdef _WIN32
+    bool should_increment_vsync = false;
+#endif
     {
         std::lock_guard<std::mutex> lock(paint_mutex_);
         if (!texture_handler_) {
             texture_handler_ = TextureHandler::Create(use_gpu_shared_texture_);
             created = true;
+#ifdef _WIN32
+            if (use_gpu_shared_texture_ && !counted_in_vsync_pump_) {
+                counted_in_vsync_pump_ = true;
+                should_increment_vsync = true;
+            }
+#endif
         }
         tid = texture_handler_->texture_id();
     }
+#ifdef _WIN32
+    if (should_increment_vsync) {
+        UpdateAttachedGpuViewCount(+1);
+    }
+#endif
     if (created && GetBrowser()) {
         // Trigger an immediate OSR repaint so the newly created texture buffer
         // receives the current frame even when the page is static and view size
@@ -843,10 +1137,24 @@ int64_t WebviewHandler::AttachView() {
 
 void WebviewHandler::ReleaseTextureHandler() {
     std::shared_ptr<TextureHandler> old_texture;
+#ifdef _WIN32
+    bool should_decrement_vsync = false;
+#endif
     {
         std::lock_guard<std::mutex> lock(paint_mutex_);
         old_texture = std::move(texture_handler_);
+#ifdef _WIN32
+        if (counted_in_vsync_pump_) {
+            counted_in_vsync_pump_ = false;
+            should_decrement_vsync = true;
+        }
+#endif
     }
+#ifdef _WIN32
+    if (should_decrement_vsync) {
+        UpdateAttachedGpuViewCount(-1);
+    }
+#endif
     if (old_texture) {
         old_texture->Dispose();
     }
@@ -863,6 +1171,11 @@ void WebviewHandler::Invalidate() {
         auto browser = self->GetBrowser();
         if (browser && browser->GetHost()) {
             browser->GetHost()->Invalidate(CefBrowserHost::PaintElementType::PET_VIEW);
+#ifdef _WIN32
+            if (self->IsUsingGpuSharedTexture()) {
+                browser->GetHost()->SendExternalBeginFrame();
+            }
+#endif
         }
     });
 }
@@ -1054,17 +1367,101 @@ void WebviewHandler::CloseAllBrowsers(bool force_close) {
     });
 }
 
-void WebviewHandler::sendScrollEvent(int x, int y, int deltaX, int deltaY, uint32_t modifiers) {
+void WebviewHandler::sendScrollEvent(float x,
+                                     float y,
+                                     float deltaX,
+                                     float deltaY,
+                                     uint32_t modifiers,
+                                     bool is_precise,
+                                     cef_wheel_event_phase_t phase) {
+    if (!std::isfinite(x) || !std::isfinite(y) ||
+        !std::isfinite(deltaX) || !std::isfinite(deltaY)) {
+        return;
+    }
     CefRefPtr<WebviewHandler> self(this);
-    PostToCefUiThread([self, x, y, deltaX, deltaY, modifiers]() {
+    PostToCefUiThread([self, x, y, deltaX, deltaY, modifiers, is_precise, phase]() {
         auto browser = self->GetBrowser();
         if (!browser || !browser->GetHost()) return;
 
-        CefMouseEvent ev;
+#if CEF_API_ADDED(15800)
+        float view_x = 0.0f;
+        float view_y = 0.0f;
+        float dpi = 1.0f;
+        {
+            std::lock_guard<std::mutex> lock(self->state_mutex_);
+            view_x = static_cast<float>(self->x_);
+            view_y = static_cast<float>(self->y_);
+            dpi = self->dpi_ > 0.0f ? self->dpi_ : 1.0f;
+        }
+
+        float screen_x = x + view_x;
+        float screen_y = y + view_y;
+#ifdef _WIN32
+        if (HWND hwnd = self->host_hwnd_.load(std::memory_order_acquire)) {
+            POINT pt = {
+                static_cast<LONG>(std::lround((x + view_x) * dpi)),
+                static_cast<LONG>(std::lround((y + view_y) * dpi)),
+            };
+            if (::ClientToScreen(hwnd, &pt)) {
+                screen_x = static_cast<float>(pt.x) / dpi;
+                screen_y = static_cast<float>(pt.y) / dpi;
+            }
+        }
+#endif
+
+        constexpr float kChromiumPixelsPerLine = 100.0f / 3.0f;
+        float pixels_per_tick_x = 100.0f;
+        float pixels_per_tick_y = 100.0f;
+#ifdef _WIN32
+        UINT scroll_lines = 3;
+        if (::SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &scroll_lines, 0) &&
+            scroll_lines > 0 && scroll_lines != WHEEL_PAGESCROLL) {
+            pixels_per_tick_y = static_cast<float>(scroll_lines) * kChromiumPixelsPerLine;
+        }
+        UINT scroll_chars = 3;
+        if (::SystemParametersInfoW(SPI_GETWHEELSCROLLCHARS, 0, &scroll_chars, 0) &&
+            scroll_chars > 0) {
+            pixels_per_tick_x = static_cast<float>(scroll_chars) * kChromiumPixelsPerLine;
+        }
+#endif
+
+        CefWheelInputEvent ev;
+        constexpr uint32_t kDisallowedWheelModifiers =
+            CEF_EVENTFLAG_PRECISION_SCROLLING_DELTA | CEF_EVENTFLAG_SCROLL_BY_PAGE;
+        ev.modifiers = modifiers & ~kDisallowedWheelModifiers;
+        ev.timestamp = 0;
         ev.x = x;
         ev.y = y;
+        ev.screen_x = screen_x;
+        ev.screen_y = screen_y;
+        ev.delta_x = deltaX;
+        ev.delta_y = deltaY;
+        ev.wheel_ticks_x = deltaX / pixels_per_tick_x;
+        ev.wheel_ticks_y = deltaY / pixels_per_tick_y;
+        if (is_precise) {
+            ev.delta_units = CEF_GESTURE_SCROLL_PRECISE_PIXEL;
+            ev.phase = phase;
+        } else {
+            ev.delta_units = CEF_GESTURE_SCROLL_PIXEL;
+            ev.phase = CEF_WHEEL_PHASE_NONE;
+        }
+        ev.momentum_phase = CEF_WHEEL_PHASE_NONE;
+        ev.rails_mode = 0;
+        ev.acceleration_ratio_x = 0.0f;
+        ev.acceleration_ratio_y = 0.0f;
+        browser->GetHost()->SendWheelEvent(ev);
+#else
+        (void)is_precise;
+        (void)phase;
+        CefMouseEvent ev;
+        ev.x = static_cast<int>(std::lround(x));
+        ev.y = static_cast<int>(std::lround(y));
         ev.modifiers = modifiers;
-        browser->GetHost()->SendMouseWheelEvent(ev, deltaX, deltaY);
+        browser->GetHost()->SendMouseWheelEvent(
+            ev,
+            static_cast<int>(std::lround(deltaX)),
+            static_cast<int>(std::lround(deltaY)));
+#endif
     });
 }
 
@@ -1516,7 +1913,11 @@ void WebviewHandler::OnAcceleratedPaint(CefRefPtr<CefBrowser> browser,
         texture = texture_handler_;
     }
     if (texture) {
-        texture->OnAcceleratedPaint(type, dirtyRects, info);
+        if (texture->OnAcceleratedPaint(type, dirtyRects, info)) {
+#ifdef _WIN32
+            NotifyAcceleratedPaintCompleted();
+#endif
+        }
     }
 }
 
@@ -1655,7 +2056,13 @@ void WebviewHandler::HandleMethodCall(
     else if (method == "setScrollDelta") {
         const auto scroll = GetScrollFromArgs(method_call.arguments());
         if (scroll) {
-            this->sendScrollEvent(scroll->x, scroll->y, scroll->dx, scroll->dy, scroll->modifiers);
+            this->sendScrollEvent(scroll->x,
+                                  scroll->y,
+                                  scroll->dx,
+                                  scroll->dy,
+                                  scroll->modifiers,
+                                  scroll->is_precise,
+                                  scroll->phase);
         }
         result->Success();
     }

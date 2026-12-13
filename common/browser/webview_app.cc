@@ -138,6 +138,7 @@ void WebviewApp::CreateBrowser(CefRefPtr<WebviewHandler> handler) {
 #ifdef _WIN32
         window_info.SetAsWindowless(host_hwnd);
         window_info.shared_texture_enabled = use_gpu;
+        window_info.external_begin_frame_enabled = use_gpu;
 #else
         (void)use_gpu;
         window_info.SetAsWindowless(nullptr);

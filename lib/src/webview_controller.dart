@@ -222,7 +222,12 @@ class WebViewController extends ChangeNotifier {
     int dy, {
     int modifiers = 0,
   }) =>
-      _setScrollDelta(position, dx, dy, modifiers: modifiers);
+      _setScrollDelta(
+        position,
+        dx.toDouble(),
+        dy.toDouble(),
+        modifiers: modifiers,
+      );
 
   static Map<String, dynamic> _deepConvertMap(Map<dynamic, dynamic> input) {
     final result = <String, dynamic>{};
@@ -577,15 +582,17 @@ class WebViewController extends ChangeNotifier {
   /// Sets the horizontal and vertical scroll delta.
   Future<void> _setScrollDelta(
     Offset position,
-    int dx,
-    int dy, {
+    double dx,
+    double dy, {
     int modifiers = 0,
+    bool isPrecise = false,
+    int phase = 0,
   }) async {
     if (!_isBrowserReady) return;
 
     return _broswerChannel.invokeMethod(
       'setScrollDelta',
-      [position.dx.round(), position.dy.round(), dx, dy, modifiers],
+      [position.dx, position.dy, dx, dy, modifiers, isPrecise, phase],
     );
   }
 

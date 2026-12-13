@@ -58,7 +58,8 @@ public:
         DisableBenchmark();
         std::lock_guard<std::mutex> lock(state_mutex_);
         disposed_ = true;
-        ready_index_ = -1;
+        displayed_index_ = -1;
+        ready_queue_count_ = 0;
         texture_.reset();
     }
 
@@ -123,9 +124,21 @@ public:
                 return true;
             }
             for (int i = 0; i < kSlotCount; ++i) {
-                if (i != ready_index_ && slots_[i].flutter_in_use_count == 0) {
+                if (i != displayed_index_ &&
+                    !IsSlotInQueueLocked(i) &&
+                    slots_[i].flutter_in_use_count == 0) {
                     write_index = i;
                     break;
+                }
+            }
+            if (write_index < 0 && ready_queue_count_ >= kMaxReadyQueue) {
+                const int oldest = ready_queue_[0];
+                if (oldest >= 0 &&
+                    oldest != displayed_index_ &&
+                    slots_[oldest].flutter_in_use_count == 0) {
+                    ready_queue_[0] = ready_queue_[1];
+                    ready_queue_count_ = kMaxReadyQueue - 1;
+                    write_index = oldest;
                 }
             }
         }
@@ -214,7 +227,12 @@ public:
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             if (!disposed_ && texture_id_ >= 0) {
-                ready_index_ = write_index;
+                if (ready_queue_count_ >= kMaxReadyQueue) {
+                    // Keep presentation latency bounded by dropping the oldest queued frame.
+                    ready_queue_[0] = ready_queue_[1];
+                    ready_queue_count_ = kMaxReadyQueue - 1;
+                }
+                ready_queue_[ready_queue_count_++] = write_index;
                 tid = texture_id_;
             }
         }
@@ -257,7 +275,8 @@ public:
     }
 
 private:
-    static constexpr int kSlotCount = 3;
+    static constexpr int kSlotCount = 4;
+    static constexpr int kMaxReadyQueue = 2;
     static constexpr int kMaxConsecutiveFailures = 3;
 
     struct SlotReleaseToken {
@@ -354,12 +373,33 @@ private:
         return true;
     }
 
+    bool IsSlotInQueueLocked(int idx) const {
+        for (int i = 0; i < ready_queue_count_; ++i) {
+            if (ready_queue_[i] == idx) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     const FlutterDesktopGpuSurfaceDescriptor* ObtainDescriptor(size_t /*width*/, size_t /*height*/) {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        if (disposed_ || ready_index_ < 0 || !slots_[ready_index_].valid) {
+        if (disposed_) {
             return nullptr;
         }
-        GpuSlot& slot = slots_[ready_index_];
+        if (ready_queue_count_ > 0) {
+            displayed_index_ = ready_queue_[0];
+            if (ready_queue_count_ == 2) {
+                ready_queue_[0] = ready_queue_[1];
+                ready_queue_count_ = 1;
+            } else {
+                ready_queue_count_ = 0;
+            }
+        }
+        if (displayed_index_ < 0 || !slots_[displayed_index_].valid) {
+            return nullptr;
+        }
+        GpuSlot& slot = slots_[displayed_index_];
         slot.flutter_in_use_count++;
         if (IsBenchmarkActive()) {
             slot.consume_start = std::chrono::steady_clock::now();
@@ -380,6 +420,7 @@ private:
 
         bool record = false;
         std::chrono::steady_clock::time_point start{};
+        int64_t tid_to_resignal = -1;
         {
             std::lock_guard<std::mutex> lock(owner->state_mutex_);
             if (idx >= 0 && idx < kSlotCount) {
@@ -391,6 +432,15 @@ private:
                 start = slot.consume_start;
                 slot.has_consume_start = false;
             }
+            if (!owner->disposed_ && owner->ready_queue_count_ > 0 && owner->texture_id_ >= 0) {
+                tid_to_resignal = owner->texture_id_;
+            }
+        }
+
+        if (tid_to_resignal >= 0) {
+            if (auto* registrar = TextureHandler::texture_registrar()) {
+                registrar->MarkTextureFrameAvailable(tid_to_resignal);
+            }
         }
 
         if (record && owner->IsBenchmarkActive()) {
@@ -400,7 +450,9 @@ private:
 
     mutable std::mutex state_mutex_;
     GpuSlot slots_[kSlotCount];
-    int ready_index_ = -1;
+    int displayed_index_ = -1;
+    int ready_queue_[kMaxReadyQueue] = {-1, -1};
+    int ready_queue_count_ = 0;
     bool disposed_ = false;
     int64_t texture_id_ = -1;
     int consecutive_failures_ = 0;

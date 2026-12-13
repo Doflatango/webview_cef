@@ -167,7 +167,13 @@ public:
     // Request that all existing browser windows close.
     void CloseAllBrowsers(bool force_close);
 
-    void sendScrollEvent(int x, int y, int deltaX, int deltaY, uint32_t modifiers = 0);
+    void sendScrollEvent(float x,
+                         float y,
+                         float deltaX,
+                         float deltaY,
+                         uint32_t modifiers = 0,
+                         bool is_precise = false,
+                         cef_wheel_event_phase_t phase = CEF_WHEEL_PHASE_NONE);
     void changeSize(float a_dpi, int width, int height);
     void updateViewOffset(int x, int y);
     void cursorClick(int x, int y, bool up,
@@ -205,8 +211,12 @@ public:
     void Invalidate();
     void SetUseGpuSharedTexture(bool enabled);
     bool IsUsingGpuSharedTexture() const;
+    bool HasAttachedView() const;
 #ifdef _WIN32
     void SetHostHwnd(HWND hwnd) { host_hwnd_.store(hwnd, std::memory_order_release); }
+    static void StartExternalBeginFramePump(int fallback_fps = 60);
+    static void StopExternalBeginFramePump();
+    static void NotifyAcceleratedPaintCompleted();
 #endif
 
     void StartRenderBenchmark();
@@ -248,6 +258,9 @@ private:
     mutable std::mutex paint_mutex_;
     std::shared_ptr<TextureHandler> texture_handler_;
     bool use_gpu_shared_texture_ = false;
+#ifdef _WIN32
+    bool counted_in_vsync_pump_ = false;
+#endif
     std::atomic<bool> scroll_offset_tracking_enabled_{false};
 #ifdef _WIN32
     std::atomic<HWND> host_hwnd_{nullptr};

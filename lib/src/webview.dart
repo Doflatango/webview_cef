@@ -25,6 +25,12 @@ const int _kCefEventFlagMiddleMouseButton = 1 << 5;
 const int _kCefEventFlagRightMouseButton = 1 << 6;
 const int _kCefEventFlagCommandDown = 1 << 7;
 
+// CEF cef_wheel_event_phase_t bitmask values.
+const int _kCefWheelPhaseNone = 0;
+const int _kCefWheelPhaseBegan = 1 << 0;
+const int _kCefWheelPhaseChanged = 1 << 2;
+const int _kCefWheelPhaseEnded = 1 << 3;
+
 class WebView extends StatefulWidget {
   final WebViewController controller;
 
@@ -46,12 +52,13 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
   int _lastClickButton = -1;
   int _clickCount = 0;
 
-  // Per-frame scroll coalescing state.
+  // Per-frame coalescing state for high-frequency precise (trackpad) scroll.
   Offset? _pendingScrollPos;
-  int _pendingScrollDx = 0;
-  int _pendingScrollDy = 0;
+  double _pendingScrollDx = 0.0;
+  double _pendingScrollDy = 0.0;
   int _pendingScrollModifiers = 0;
   int? _scrollFrameCallbackId;
+  bool _panZoomBeganSent = false;
 
   static const Duration _kDoubleClickInterval = Duration(milliseconds: 500);
   static const double _kDoubleClickMaxDistance = 4.0;
@@ -206,30 +213,29 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
     return _clickCount;
   }
 
-  int _roundScrollDelta(double value) {
-    if (value == 0) return 0;
-    final rounded = value.round();
-    if (rounded != 0) return rounded;
-    return value > 0 ? 1 : -1;
-  }
-
   void _clearPendingScroll() {
     if (_scrollFrameCallbackId != null) {
       SchedulerBinding.instance.cancelFrameCallbackWithId(_scrollFrameCallbackId!);
       _scrollFrameCallbackId = null;
     }
     _pendingScrollPos = null;
-    _pendingScrollDx = 0;
-    _pendingScrollDy = 0;
+    _pendingScrollDx = 0.0;
+    _pendingScrollDy = 0.0;
     _pendingScrollModifiers = 0;
+    _panZoomBeganSent = false;
   }
 
-  void _enqueueScrollDelta(Offset pos, int dx, int dy, {int modifiers = 0}) {
-    if (dx == 0 && dy == 0) return;
+  void _enqueuePreciseScrollDelta(
+    Offset pos,
+    double dx,
+    double dy, {
+    int modifiers = 0,
+  }) {
+    if (dx == 0.0 && dy == 0.0) return;
 
-    if ((_pendingScrollDx != 0 || _pendingScrollDy != 0) &&
+    if ((_pendingScrollDx != 0.0 || _pendingScrollDy != 0.0) &&
         modifiers != _pendingScrollModifiers) {
-      _flushPendingScroll();
+      _flushPendingPreciseScroll();
     }
 
     _pendingScrollPos = pos;
@@ -240,13 +246,13 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
     if (_scrollFrameCallbackId == null) {
       _scrollFrameCallbackId = SchedulerBinding.instance.scheduleFrameCallback((_) {
         _scrollFrameCallbackId = null;
-        _flushPendingScroll();
+        _flushPendingPreciseScroll();
       });
       SchedulerBinding.instance.scheduleFrame();
     }
   }
 
-  void _flushPendingScroll() {
+  void _flushPendingPreciseScroll() {
     if (_scrollFrameCallbackId != null) {
       SchedulerBinding.instance.cancelFrameCallbackWithId(_scrollFrameCallbackId!);
       _scrollFrameCallbackId = null;
@@ -256,12 +262,21 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
     final dy = _pendingScrollDy;
     final modifiers = _pendingScrollModifiers;
     _pendingScrollPos = null;
-    _pendingScrollDx = 0;
-    _pendingScrollDy = 0;
+    _pendingScrollDx = 0.0;
+    _pendingScrollDy = 0.0;
     _pendingScrollModifiers = 0;
 
-    if (!mounted || pos == null || (dx == 0 && dy == 0)) return;
-    unawaited(_controller._setScrollDelta(pos, dx, dy, modifiers: modifiers));
+    if (!mounted || pos == null || (dx == 0.0 && dy == 0.0)) return;
+    final phase = _panZoomBeganSent ? _kCefWheelPhaseChanged : _kCefWheelPhaseBegan;
+    _panZoomBeganSent = true;
+    unawaited(_controller._setScrollDelta(
+      pos,
+      dx,
+      dy,
+      modifiers: modifiers,
+      isPrecise: true,
+      phase: phase,
+    ));
   }
 
   @override
@@ -344,34 +359,69 @@ class WebViewState extends State<WebView> with _WebViewTextInput {
             },
             onPointerSignal: (signal) {
               if (signal is PointerScrollEvent) {
-                var dx = _roundScrollDelta(signal.scrollDelta.dx);
-                var dy = _roundScrollDelta(signal.scrollDelta.dy);
+                var dx = signal.scrollDelta.dx;
+                var dy = signal.scrollDelta.dy;
                 if (_shouldUpdateZoomLevel()) {
-                  _controller._increaseZoomLevel(
-                    dy > 0 ? -kZoomLevelUnit : kZoomLevelUnit,
-                  );
+                  if (dy != 0.0) {
+                    _controller._increaseZoomLevel(
+                      dy > 0 ? -kZoomLevelUnit : kZoomLevelUnit,
+                    );
+                  }
                   return;
+                }
+
+                // Flutter Windows divides WM_MOUSEWHEEL pixel offsets by DPR in
+                // PointerEventConverter; multiply back so 1 wheel notch matches
+                // Chrome's CSS pixel scroll distance across all DPI scales.
+                if (Platform.isWindows) {
+                  final dpr = MediaQuery.maybeOf(context)?.devicePixelRatio ??
+                      PlatformDispatcher.instance.implicitView?.devicePixelRatio ??
+                      1.0;
+                  dx *= dpr;
+                  dy *= dpr;
                 }
 
                 if (!Platform.isMacOS) {
                   dx = -dx;
                   dy = -dy;
                 }
-                _enqueueScrollDelta(
-                  signal.localPosition,
-                  dx,
-                  dy,
-                  modifiers: _currentModifiers(signal.buttons),
-                );
+                if (dx != 0.0 || dy != 0.0) {
+                  unawaited(_controller._setScrollDelta(
+                    signal.localPosition,
+                    dx,
+                    dy,
+                    modifiers: _currentModifiers(signal.buttons),
+                    isPrecise: false,
+                    phase: _kCefWheelPhaseNone,
+                  ));
+                }
               }
             },
+            onPointerPanZoomStart: (event) {
+              _flushPendingPreciseScroll();
+              _panZoomBeganSent = false;
+            },
             onPointerPanZoomUpdate: (event) {
-              _enqueueScrollDelta(
+              _enqueuePreciseScrollDelta(
                 event.localPosition,
-                _roundScrollDelta(event.panDelta.dx),
-                _roundScrollDelta(event.panDelta.dy),
+                event.panDelta.dx,
+                event.panDelta.dy,
                 modifiers: _currentModifiers(),
               );
+            },
+            onPointerPanZoomEnd: (event) {
+              _flushPendingPreciseScroll();
+              if (_panZoomBeganSent) {
+                _panZoomBeganSent = false;
+                unawaited(_controller._setScrollDelta(
+                  event.localPosition,
+                  0.0,
+                  0.0,
+                  modifiers: _currentModifiers(),
+                  isPrecise: true,
+                  phase: _kCefWheelPhaseEnded,
+                ));
+              }
             },
             child: ValueListenableBuilder<CursorType>(
               valueListenable: _controller._cursorType,

@@ -278,7 +278,7 @@ int QueryMonitorRefreshRate(HWND hwnd) {
 
 	CefRefPtr<WebviewApp> app;
 
-	void startCEF(CefSettings cefs) {
+	void startCEF(CefSettings cefs, int initial_refresh_rate) {
 		CefMainArgs mainArgs(::GetModuleHandle(nullptr));
 		cefs.no_sandbox = true;
 		cefs.windowless_rendering_enabled = true;
@@ -291,7 +291,11 @@ int QueryMonitorRefreshRate(HWND hwnd) {
 			::OutputDebugStringA(err.c_str());
 			return;
 		}
+		if (app && app->IsGpuAccelerationActive()) {
+			WebviewHandler::StartExternalBeginFramePump(initial_refresh_rate);
+		}
 		CefRunMessageLoop();
+		WebviewHandler::StopExternalBeginFramePump();
 		CefShutdown();
 	}
 
@@ -393,6 +397,7 @@ int QueryMonitorRefreshRate(HWND hwnd) {
 	}
 
 	WebviewCefPlugin::~WebviewCefPlugin() {
+		WebviewHandler::StopExternalBeginFramePump();
 		CleanupWindowHooks();
 	}
 
@@ -802,11 +807,13 @@ int QueryMonitorRefreshRate(HWND hwnd) {
 					app->SetBackgroundColor(background_color);
 					app->SetHostHwnd(flutter_view_hwnd_);
 				}
+				int initial_refresh_rate = 60;
 				if (gpu_active) {
 					current_refresh_rate_ = QueryMonitorRefreshRate(flutter_view_hwnd_);
+					initial_refresh_rate = current_refresh_rate_;
 				}
-				std::thread([cefSettings]() {
-					startCEF(cefSettings);
+				std::thread([cefSettings, initial_refresh_rate]() {
+					startCEF(cefSettings, initial_refresh_rate);
 				}).detach();
 				init = true;
 			}

@@ -49,6 +49,9 @@ public:
                                                 // host-installed Chrome extensions in the Windows registry.
                                                 command_line->AppendSwitch("disable-extensions");
                                             }
+                                            if (!command_line->HasSwitch("disable-smooth-scrolling")) {
+                                                command_line->AppendSwitch("enable-smooth-scrolling");
+                                            }
                                             if (!IsGpuAccelerationActive()) {
                                                 command_line->AppendSwitch("disable-gpu");
                                                 command_line->AppendSwitch("disable-gpu-compositing");
