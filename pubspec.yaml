@@ -1,6 +1,6 @@
 name: webview_cef
 description: Flutter Desktop Webview backed by CEF (Chromium Embedded Framework)
-version: 0.0.8
+version: 1.1.0
 homepage: https://github.com/hlwhl/webview_cef
 
 environment:

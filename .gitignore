@@ -77,3 +77,4 @@ example/DawnCache*
 # example/windows/
 windows/cefbins_old
 windows/third/cef_old
+benchmark
